@@ -20,7 +20,12 @@ from pc_app.pipeline.enricher import enrich_pending_datasets
 from pc_app.routes.batches import router as batches_router
 from pc_app.routes.datasets import enrich_router, router as datasets_router
 from pc_app.routes.pages import router as pages_router
-from pc_app.routes.papers import _DEFAULT_KEYWORDS, _run_fetch_job, router as papers_router
+from pc_app.routes.papers import (
+    _DEFAULT_KEYWORDS,
+    _run_fetch_job,
+    create_pipeline_state,
+    router as papers_router,
+)
 from pc_app.routes.settings import router as settings_router
 from pc_app.scheduler import MirrorScheduler
 from shared.config import AppSettings, MissingConfigError, ProxyConfig, ProxyConfigService
@@ -104,11 +109,12 @@ def create_pc_app(
         resolved_ai = AIProviderFactory.from_env(settings, proxy_cfg=resolved_proxy)
 
     pipeline_logs: deque[str] = deque(maxlen=200)
+    pipeline_state = create_pipeline_state()
 
     def _scheduled_fetch() -> None:
         _run_fetch_job(
             engine=engine,
-            source_keys=["openalex_iclr", "openalex_icml", "openalex_neurips", "cn_cjc", "cn_jos"],
+            source_keys=["openalex_iclr", "openalex_tkde", "cn_cjc", "cn_jos"],
             keywords=list(_DEFAULT_KEYWORDS),
             force_full=False,
             proxy_cfg=app.state.proxy_cfg,
@@ -119,6 +125,7 @@ def create_pc_app(
             storage=app.state.storage,
             openlist_root=app.state.openlist_root,
             pipeline_logs=pipeline_logs,
+            pipeline_state=pipeline_state,
         )
 
     def _scheduled_enrich() -> None:
@@ -171,6 +178,7 @@ def create_pc_app(
     app.state.proxy_cfg = resolved_proxy
     app.state.retry_wait_seconds = retry_wait_seconds
     app.state.pipeline_logs = pipeline_logs
+    app.state.pipeline_state = pipeline_state
     app.state.scheduler = scheduler
 
     if SHARED_STATIC_DIR.is_dir():

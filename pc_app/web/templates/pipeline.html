@@ -48,52 +48,76 @@
 
       <div style="border-top:1px solid #343A46;padding-top:14px;">
         <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:8px;">
+          <span class="text-secondary">待解析论文队列</span>
+          <span id="fetched-papers-count" class="text-secondary" style="font-weight:600;">{{ fetched_papers_count }} 篇</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:8px;">
           <span class="text-secondary">下一批队列进度</span>
-          <span class="text-ok">{{ pending_count }} / 5</span>
+          <span id="pending-queue-text" class="text-ok">{{ pending_count }} / 5</span>
         </div>
         <div style="height:8px;background:#181B20;border-radius:4px;overflow:hidden;">
-          <div style="height:100%;width:{{ [pending_count * 20, 100]|min }}%;background:#3B7682;"></div>
+          <div id="pending-queue-bar" style="height:100%;width:{{ [pending_count * 20, 100]|min }}%;background:#3B7682;transition:width 240ms ease;"></div>
         </div>
       </div>
 
       <div style="display:flex;flex-direction:column;gap:9px;margin-top:auto;">
         <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm"
-          onclick="tsPostJson('/api/papers/fetch', {source_keys:['openalex_iclr','openalex_tkde'], keywords:['time series forecasting benchmark dataset']}, d => '已启动论文拉取与 AI 数据集挖掘（' + d.sources_count + ' 个学术源），下方实时日志将每 3 秒自动更新！').then(d => { if (d) window.dispatchEvent(new CustomEvent('ts-show-live-logs')); })">立即拉取新论文</button>
+          onclick="tsPostJson('/api/papers/fetch', {source_keys:['openalex_iclr','openalex_tkde'], keywords:['time series forecasting benchmark dataset']}, d => '已启动论文拉取与 AI 数据集挖掘（' + d.sources_count + ' 个学术源），上方步骤与下方日志将实时高亮更新！').then(d => { if (d) { window.dispatchEvent(new CustomEvent('ts-show-live-logs')); if (window.tsPollPipelineState) window.tsPollPipelineState(); } })">立即拉取新论文</button>
         <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm"
           onclick="tsPostJson('/api/enrich/trigger', {}, d => '已触发独立 AI 联网补全（状态：' + (d.status || 'accepted') + '）')">触发 AI 联网补全</button>
         <button type="button" class="btn-solid btn-solid--positive btn-solid--sm"
           onclick="tsPostJson('/api/staging/cleanup', {}, d => d.is_empty ? '暂存目录已清空检空通过（0 B），已放行下一批次！' : '尚有残留文件，请重试').then(d => { if (d) setTimeout(() => location.reload(), 600); })">清空暂存并检空</button>
         <button type="button" class="btn-solid btn-solid--primary btn-solid--sm"
           onclick="tsPostJson('/api/sync/publish', {}, d => '三份权威文档已推送至百度网盘 SVIP（' + (d.uploaded_files ? d.uploaded_files.length : 0) + ' 个文件）')">重渲染三文档推网盘</button>
+        <button type="button" class="btn-solid btn-solid--danger btn-solid--xs" style="margin-top:4px;"
+          onclick="tsPostJson('/api/pipeline/clear-stale', {clear_fetched_papers:false}, d => '已清理未运行批次 ' + d.removed_batches + ' 个并清空日志').then(d => { if (d) { window.dispatchEvent(new CustomEvent('ts-show-live-logs')); if (window.tsPollPipelineState) window.tsPollPipelineState(); } })">清理未运行批次与日志</button>
+        <button type="button" class="btn-solid btn-solid--secondary btn-solid--xs"
+          onclick="tsPostJson('/api/pipeline/clear-stale', {clear_fetched_papers:true}, d => '已移除未解析论文 ' + d.cleared_papers + ' 篇并重置队列').then(d => { if (d) { window.dispatchEvent(new CustomEvent('ts-show-live-logs')); if (window.tsPollPipelineState) window.tsPollPipelineState(); } })">清空待解析论文队列</button>
       </div>
     </aside>
 
     <!-- 右栏三段：Run Summary + DAG 点阵画布 + 折叠日志与三文档面板 -->
     <div style="display:flex;flex-direction:column;gap:16px;">
       <section class="ts-card" style="min-height:72px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
-        <div style="display:flex;flex-wrap:wrap;gap:16px;font-size:13px;">
-          <span>状态：<strong>{{ latest_batch.status if latest_batch else "空闲等待" }}</strong></span>
+        <div style="display:flex;flex-wrap:wrap;gap:16px;font-size:13px;align-items:center;">
+          <span>状态：<strong id="pipeline-status-text">{{ "执行中" if pipeline_state.running else (latest_batch.status if latest_batch else "空闲等待") }}</strong></span>
           <span class="{% if staging.is_empty %}text-ok{% else %}text-err{% endif %}">
             暂存闸门：{% if staging.is_empty %}0 B 放行{% else %}残留 {{ staging.remaining_entries|length }} 项锁定{% endif %}
           </span>
-          <span class="text-muted">待下载：{{ pending_count }} / 5</span>
+          <span id="pipeline-pending-summary" class="text-muted">待下载：{{ pending_count }} / 5</span>
+          <span id="pipeline-live-detail" class="text-secondary" style="font-size:12.5px;">{{ pipeline_state.current_detail }}</span>
         </div>
         <div style="display:flex;gap:12px;">
           <button type="button" class="btn-solid btn-solid--primary btn-solid--sm"
             {% if not staging.is_empty %}disabled title="请先清空暂存目录"{% endif %}
-            onclick="tsPostJson('/api/batches/trigger', {dataset_ids: null}, d => '已受理批次 ' + d.batch_id + '（共 ' + d.dataset_ids.length + ' 份），可在下方查看执行日志！').then(d => { if (d) window.dispatchEvent(new CustomEvent('ts-show-live-logs')); })">触发新批次</button>
+            onclick="tsPostJson('/api/batches/trigger', {dataset_ids: null}, d => '已受理批次 ' + d.batch_id + '（共 ' + d.dataset_ids.length + ' 份），可在下方查看执行日志！').then(d => { if (d) { window.dispatchEvent(new CustomEvent('ts-show-live-logs')); if (window.tsPollPipelineState) window.tsPollPipelineState(); } })">触发新批次</button>
           <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm"
             onclick="tsPostJson('/api/sync/publish', {}, d => '已同步三文档至百度网盘 SVIP（' + (d.uploaded_files ? d.uploaded_files.length : 0) + ' 个文件）')">同步三文档</button>
         </div>
       </section>
 
-      <!-- 点阵 DAG 拓扑画布（LangGraph graph_json -> Dagre.js） -->
+      <!-- 点阵 DAG 拓扑画布（6 阶段自动发现流程 + LangGraph 11 节点 DAG 实时步骤高亮） -->
       <section class="dag-canvas" aria-label="LangGraph 流水线 DAG 画布">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-          <span style="font-size:13px;font-weight:700;">LangGraph 批次状态图拓扑（Dagre.js 自动布局）</span>
-          <span class="text-muted" style="font-size:12px;">{{ dag_data.nodes|length }} 节点 · {{ dag_data.edges|length }} 边</span>
+          <span style="font-size:13px;font-weight:700;">全链路实时步骤监控 &amp; LangGraph 批次状态图拓扑</span>
+          <span class="text-muted" style="font-size:12px;">{{ dag_data.nodes|length }} 节点 · {{ dag_data.edges|length }} 边 · 每 2 秒同步高亮</span>
         </div>
-        <svg id="dag-svg" width="100%" height="260" role="img" aria-label="流水线节点拓扑图"></svg>
+
+        <div class="pipe-flow" aria-label="论文发现与 AI 挖掘实时阶段">
+          <div class="pipe-stage" data-stage-id="fetch_papers"><span class="pipe-stage-dot"></span><span>① 多源拉取论文</span></div>
+          <span class="pipe-arrow">→</span>
+          <div class="pipe-stage" data-stage-id="download_pdf"><span class="pipe-stage-dot"></span><span>② PDF 下载验真</span></div>
+          <span class="pipe-arrow">→</span>
+          <div class="pipe-stage" data-stage-id="split_sections"><span class="pipe-stage-dot"></span><span>③ 章节提取切分</span></div>
+          <span class="pipe-arrow">→</span>
+          <div class="pipe-stage" data-stage-id="ai_extract"><span class="pipe-stage-dot"></span><span>④ 独立 AI JSON</span></div>
+          <span class="pipe-arrow">→</span>
+          <div class="pipe-stage" data-stage-id="code_dedup"><span class="pipe-stage-dot"></span><span>⑤ 代码判重入库</span></div>
+          <span class="pipe-arrow">→</span>
+          <div class="pipe-stage" data-stage-id="batch_sync"><span class="pipe-stage-dot"></span><span>⑥ 满 5 份推 SVIP</span></div>
+        </div>
+
+        <svg id="dag-svg" width="100%" height="230" preserveAspectRatio="xMidYMid meet" role="img" aria-label="流水线节点拓扑图"></svg>
         <script id="dag-graph-json" type="application/json">{{ graph_json_str|safe }}</script>
       </section>
 
@@ -153,46 +177,131 @@
   document.addEventListener("DOMContentLoaded", function () {
     const jsonEl = document.getElementById("dag-graph-json");
     const svg = document.getElementById("dag-svg");
-    if (!jsonEl || !svg || !window.dagre) return;
-    const data = JSON.parse(jsonEl.textContent || '{"nodes":[],"edges":[]}');
-    const g = new window.dagre.graphlib.Graph();
-    g.setGraph({ rankdir: "LR", nodesep: 28, ranksep: 56 });
-    g.setDefaultEdgeLabel(() => ({}));
-    data.nodes.forEach(n => g.setNode(n.id, { label: n.label, width: 156, height: 38 }));
-    data.edges.forEach(e => g.setEdge(e.source, e.target));
-    window.dagre.layout(g);
-    const ns = "http://www.w3.org/2000/svg";
-    g.edges().forEach(e => {
-      const pts = g.edge(e).points || [];
-      if (pts.length < 2) return;
-      const d = pts.map((p, i) => (i === 0 ? "M" : "L") + p.x + " " + p.y).join(" ");
-      const path = document.createElementNS(ns, "path");
-      path.setAttribute("d", d);
-      path.setAttribute("fill", "none");
-      path.setAttribute("stroke", "#4D96A6");
-      path.setAttribute("stroke-width", "1.6");
-      svg.appendChild(path);
-    });
-    g.nodes().forEach(id => {
-      const node = g.node(id);
-      const rect = document.createElementNS(ns, "rect");
-      rect.setAttribute("x", node.x - node.width / 2);
-      rect.setAttribute("y", node.y - node.height / 2);
-      rect.setAttribute("width", node.width);
-      rect.setAttribute("height", node.height);
-      rect.setAttribute("rx", "8");
-      rect.setAttribute("fill", "#252930");
-      rect.setAttribute("stroke", "#5B9CA9");
-      svg.appendChild(rect);
-      const text = document.createElementNS(ns, "text");
-      text.setAttribute("x", node.x);
-      text.setAttribute("y", node.y + 4);
-      text.setAttribute("text-anchor", "middle");
-      text.setAttribute("fill", "#FFFFFF");
-      text.setAttribute("font-size", "11");
-      text.textContent = node.label;
-      svg.appendChild(text);
-    });
+    const dagRects = {};
+    if (jsonEl && svg && window.dagre) {
+      const data = JSON.parse(jsonEl.textContent || '{"nodes":[],"edges":[]}');
+      const g = new window.dagre.graphlib.Graph();
+      g.setGraph({ rankdir: "LR", nodesep: 24, ranksep: 44, marginx: 16, marginy: 16 });
+      g.setDefaultEdgeLabel(() => ({}));
+      data.nodes.forEach(n => g.setNode(n.id, { label: n.label, width: 146, height: 36 }));
+      data.edges.forEach(e => g.setEdge(e.source, e.target));
+      window.dagre.layout(g);
+
+      const gw = Math.max(g.graph().width || 960, 640);
+      const gh = Math.max(g.graph().height || 200, 160);
+      svg.setAttribute("viewBox", "0 0 " + Math.ceil(gw) + " " + Math.ceil(gh));
+
+      const ns = "http://www.w3.org/2000/svg";
+      g.edges().forEach(e => {
+        const pts = g.edge(e).points || [];
+        if (pts.length < 2) return;
+        const d = pts.map((p, i) => (i === 0 ? "M" : "L") + p.x.toFixed(1) + " " + p.y.toFixed(1)).join(" ");
+        const path = document.createElementNS(ns, "path");
+        path.setAttribute("d", d);
+        path.setAttribute("fill", "none");
+        path.setAttribute("stroke", "#4D96A6");
+        path.setAttribute("stroke-width", "1.6");
+        svg.appendChild(path);
+      });
+
+      g.nodes().forEach(id => {
+        const node = g.node(id);
+        const rect = document.createElementNS(ns, "rect");
+        rect.setAttribute("x", (node.x - node.width / 2).toFixed(1));
+        rect.setAttribute("y", (node.y - node.height / 2).toFixed(1));
+        rect.setAttribute("width", String(node.width));
+        rect.setAttribute("height", String(node.height));
+        rect.setAttribute("rx", "8");
+        rect.setAttribute("fill", "#252930");
+        rect.setAttribute("stroke", "#454D5C");
+        rect.setAttribute("stroke-width", "1.4");
+        rect.setAttribute("data-dag-node", id);
+        svg.appendChild(rect);
+        dagRects[id] = rect;
+
+        const text = document.createElementNS(ns, "text");
+        text.setAttribute("x", node.x.toFixed(1));
+        text.setAttribute("y", (node.y + 4).toFixed(1));
+        text.setAttribute("text-anchor", "middle");
+        text.setAttribute("fill", "#FFFFFF");
+        text.setAttribute("font-size", "11.5");
+        text.setAttribute("font-weight", "600");
+        text.textContent = node.label;
+        svg.appendChild(text);
+      });
+    }
+
+    function applyPipelineState(st) {
+      if (!st) return;
+      const doneSet = new Set(st.completed_stages || []);
+      const failSet = new Set(st.failed_stages || []);
+      const active = st.active_stage || "";
+
+      document.querySelectorAll("[data-stage-id]").forEach(el => {
+        const id = el.getAttribute("data-stage-id");
+        el.classList.remove("pipe-stage--active", "pipe-stage--done", "pipe-stage--fail");
+        if (id === active) {
+          el.classList.add("pipe-stage--active");
+        } else if (failSet.has(id)) {
+          el.classList.add("pipe-stage--fail");
+        } else if (doneSet.has(id)) {
+          el.classList.add("pipe-stage--done");
+        }
+      });
+
+      Object.keys(dagRects).forEach(id => {
+        const r = dagRects[id];
+        if (id === active) {
+          r.setAttribute("fill", "#3B7682");
+          r.setAttribute("stroke", "#6BB4C3");
+          r.setAttribute("stroke-width", "2.6");
+        } else if (failSet.has(id)) {
+          r.setAttribute("fill", "#302125");
+          r.setAttribute("stroke", "#FF6B6B");
+          r.setAttribute("stroke-width", "2.0");
+        } else if (doneSet.has(id)) {
+          r.setAttribute("fill", "#1F2F28");
+          r.setAttribute("stroke", "#4ADE80");
+          r.setAttribute("stroke-width", "2.0");
+        } else {
+          r.setAttribute("fill", "#252930");
+          r.setAttribute("stroke", "#454D5C");
+          r.setAttribute("stroke-width", "1.4");
+        }
+      });
+
+      const statusEl = document.getElementById("pipeline-status-text");
+      if (statusEl) {
+        statusEl.textContent = st.running ? "执行中" : (st.latest_batch_status || "空闲等待");
+        statusEl.className = st.running ? "text-ok" : "";
+      }
+      const detailEl = document.getElementById("pipeline-live-detail");
+      if (detailEl && st.current_detail) {
+        detailEl.textContent = st.current_detail;
+      }
+      const fetchedEl = document.getElementById("fetched-papers-count");
+      if (fetchedEl && typeof st.fetched_papers_count === "number") {
+        fetchedEl.textContent = st.fetched_papers_count + " 篇";
+      }
+      const pendText = document.getElementById("pending-queue-text");
+      const pendSum = document.getElementById("pipeline-pending-summary");
+      const pendBar = document.getElementById("pending-queue-bar");
+      if (typeof st.pending_count === "number") {
+        if (pendText) pendText.textContent = st.pending_count + " / 5";
+        if (pendSum) pendSum.textContent = "待下载：" + st.pending_count + " / 5";
+        if (pendBar) pendBar.style.width = Math.min(st.pending_count * 20, 100) + "%";
+      }
+    }
+
+    window.tsPollPipelineState = function () {
+      fetch("/api/pipeline/state")
+        .then(r => (r.ok ? r.json() : null))
+        .then(applyPipelineState)
+        .catch(() => {});
+    };
+
+    window.tsPollPipelineState();
+    setInterval(window.tsPollPipelineState, 2000);
   });
 </script>
 {% endblock %}

@@ -51,6 +51,50 @@ class FetchPapersRequest(BaseModel):
     force_full: bool = False
 
 
+def create_pipeline_state() -> dict[str, Any]:
+    return {
+        "running": False,
+        "active_stage": None,
+        "completed_stages": [],
+        "failed_stages": [],
+        "current_detail": "空闲等待，点击左下角「立即拉取新论文」启动自动化采集流水线",
+        "updated_at": "",
+    }
+
+
+def update_pipeline_state(
+    state: dict[str, Any] | None,
+    *,
+    running: bool | None = None,
+    active_stage: str | None = ...,  # type: ignore[assignment]
+    completed: str | None = None,
+    failed: str | None = None,
+    detail: str | None = None,
+    reset: bool = False,
+) -> None:
+    if state is None:
+        return
+    if reset:
+        state["completed_stages"] = []
+        state["failed_stages"] = []
+        state["active_stage"] = None
+    if running is not None:
+        state["running"] = running
+    if active_stage is not ...:
+        state["active_stage"] = active_stage
+    if completed:
+        if completed not in state["completed_stages"]:
+            state["completed_stages"].append(completed)
+        if completed in state["failed_stages"]:
+            state["failed_stages"].remove(completed)
+    if failed:
+        if failed not in state["failed_stages"]:
+            state["failed_stages"].append(failed)
+    if detail is not None:
+        state["current_detail"] = detail
+    state["updated_at"] = datetime.now().strftime("%H:%M:%S")
+
+
 def _append_log(pipeline_logs: deque[str] | None, level: str, message: str) -> None:
     if pipeline_logs is None:
         return
@@ -72,10 +116,19 @@ def _run_fetch_job(
     storage: Any = None,
     openlist_root: str = "/ts_dataset_mirror",
     pipeline_logs: deque[str] | None = None,
+    pipeline_state: dict[str, Any] | None = None,
     max_papers_per_run: int = 8,
 ) -> None:
+    update_pipeline_state(
+        pipeline_state,
+        reset=True,
+        running=True,
+        active_stage="fetch_papers",
+        detail=f"① 正在多源拉取时序预测论文（{', '.join(source_keys)}）...",
+    )
     _append_log(pipeline_logs, "INFO", f"开始论文采集任务，共 {len(source_keys)} 个学术源：{', '.join(source_keys)}")
     with Session(engine) as session:
+        fetch_ok_any = False
         for key in source_keys:
             row = session.get(SyncCursor, key)
             cursor = None if force_full else (row.last_cursor if row else None)
@@ -88,6 +141,7 @@ def _run_fetch_job(
                     session=session,
                     retry_wait_seconds=retry_wait_seconds,
                 )
+                fetch_ok_any = True
                 _append_log(
                     pipeline_logs,
                     "INFO",
@@ -97,8 +151,20 @@ def _run_fetch_job(
                 _append_log(pipeline_logs, "ERROR", f"学术源 {key} 拉取失败：{exc}")
                 continue
 
+        if fetch_ok_any:
+            update_pipeline_state(pipeline_state, completed="fetch_papers")
+        else:
+            update_pipeline_state(pipeline_state, failed="fetch_papers")
+
         if ai_client is None:
             _append_log(pipeline_logs, "WARN", "未配置大模型客户端，跳过自动 PDF 解析与 AI 数据集提取")
+            update_pipeline_state(
+                pipeline_state,
+                running=False,
+                active_stage=None,
+                failed="ai_extract",
+                detail="未检测到 TSM_LLM_API_KEY，已跳过自动 PDF 解析与 AI 提取",
+            )
             return
 
         all_fetched = list(
@@ -112,6 +178,12 @@ def _run_fetch_job(
         pending_papers = all_fetched[:max_papers_per_run]
         if not pending_papers:
             _append_log(pipeline_logs, "INFO", "当前无待解析新论文，采集流水线结束。")
+            update_pipeline_state(
+                pipeline_state,
+                running=False,
+                active_stage=None,
+                detail="本轮结束：当前无待解析新论文",
+            )
             return
 
         resolved_ws = workspace_dir or Path("./workspace_data")
@@ -122,8 +194,9 @@ def _run_fetch_job(
         _append_log(pipeline_logs, "INFO", f"进入自动 PDF 下载与单篇独立 AI 挖掘阶段，本轮待处理 {len(pending_papers)} 篇论文...")
         total_new_datasets = 0
         should_trigger_batch = False
+        total_count = len(pending_papers)
 
-        for paper_row in pending_papers:
+        for idx, paper_row in enumerate(pending_papers, start=1):
             short_title = paper_row.title[:48]
             paper_dto = PaperMetaDTO(
                 paper_id=paper_row.paper_id,
@@ -137,6 +210,11 @@ def _run_fetch_job(
                 repo_url=paper_row.repo_url,
             )
             try:
+                update_pipeline_state(
+                    pipeline_state,
+                    active_stage="download_pdf",
+                    detail=f"② ({idx}/{total_count}) 正在下载并验真 PDF：《{short_title}》",
+                )
                 if not paper_dto.pdf_url.strip():
                     _append_log(pipeline_logs, "INFO", f"《{short_title}》无免费 PDF 直链，尝试 arXiv 补全...")
                     arxiv = enrich_pdf_from_arxiv(paper_dto, proxy_cfg, retry_wait_seconds=retry_wait_seconds)
@@ -160,23 +238,43 @@ def _run_fetch_job(
                 )
                 paper_row.status = "parsed"
                 session.commit()
+                update_pipeline_state(pipeline_state, completed="download_pdf")
 
+                update_pipeline_state(
+                    pipeline_state,
+                    active_stage="split_sections",
+                    detail=f"③ ({idx}/{total_count}) 正在提取数据集章节：《{short_title}》",
+                )
                 bundle = extract_sections(verified.pdf_path, paper_dto)
                 if not bundle.is_readable or bundle.extraction_mode in ("unreadable_scanned", "no_dataset_signal"):
                     paper_row.status = "skipped"
                     session.commit()
                     _append_log(pipeline_logs, "WARN", f"跳过《{short_title}》：未检测到有效数据集章节（{bundle.extraction_mode}）")
                     continue
+                update_pipeline_state(pipeline_state, completed="split_sections")
 
+                update_pipeline_state(
+                    pipeline_state,
+                    active_stage="ai_extract",
+                    detail=f"④ ({idx}/{total_count}) 独立 AI 会话提取固定 JSON：《{short_title}》",
+                )
                 _append_log(pipeline_logs, "INFO", f"单篇独立 AI 提取中：《{short_title}》（章节 {bundle.char_count} 字符）...")
                 extraction = extract_datasets_from_section(
                     bundle,
                     ai_client,
                     retry_wait_seconds=retry_wait_seconds,
                 )
+                update_pipeline_state(pipeline_state, completed="ai_extract")
+
+                update_pipeline_state(
+                    pipeline_state,
+                    active_stage="code_dedup",
+                    detail=f"⑤ ({idx}/{total_count}) 代码归一化判重与建档：《{short_title}》",
+                )
                 dedup = filter_and_register_candidates(extraction, session, local_docs_dir=docs_dir)
                 paper_row.status = "extracted"
                 session.commit()
+                update_pipeline_state(pipeline_state, completed="code_dedup")
 
                 inserted_cnt = len(dedup.inserted_dataset_ids)
                 total_new_datasets += inserted_cnt
@@ -194,6 +292,11 @@ def _run_fetch_job(
                 _append_log(pipeline_logs, "ERROR", f"论文处理异常《{short_title}》：{exc}")
 
         if total_new_datasets > 0 and storage is not None:
+            update_pipeline_state(
+                pipeline_state,
+                active_stage="batch_sync",
+                detail="⑥ 正在将最新数据集清单与三文档推送至百度网盘 SVIP...",
+            )
             try:
                 render_and_publish(session, storage, docs_dir, remote_root=openlist_root)
                 _append_log(pipeline_logs, "OK", f"已将新增的 {total_new_datasets} 份数据集清单与三文档推送至百度网盘 SVIP。")
@@ -201,6 +304,11 @@ def _run_fetch_job(
                 _append_log(pipeline_logs, "ERROR", f"网盘清单同步失败：{exc}")
 
         if should_trigger_batch and storage is not None:
+            update_pipeline_state(
+                pipeline_state,
+                active_stage="batch_sync",
+                detail="⑥ 待下载队列已满 5 份，正在启动 LangGraph 批次执行...",
+            )
             st = get_staging_status(resolved_staging, db=session)
             if not st.is_empty:
                 _append_log(
@@ -228,6 +336,17 @@ def _run_fetch_job(
                     )
                     session.commit()
                     _append_log(pipeline_logs, "INFO", f"待下载队列已满 5 份，自动启动 LangGraph 批次 {batch_id}...")
+
+                    def _on_batch_stage(node_id: str, st_kind: str, msg: str) -> None:
+                        if st_kind == "active":
+                            update_pipeline_state(pipeline_state, active_stage=node_id, detail=msg)
+                            _append_log(pipeline_logs, "INFO", f"[DAG:{node_id}] {msg}")
+                        elif st_kind == "completed":
+                            update_pipeline_state(pipeline_state, completed=node_id, detail=msg)
+                        elif st_kind == "failed":
+                            update_pipeline_state(pipeline_state, failed=node_id, detail=msg)
+                            _append_log(pipeline_logs, "ERROR", f"[DAG:{node_id}] {msg}")
+
                     try:
                         summary = run_batch(
                             batch_id,
@@ -240,16 +359,28 @@ def _run_fetch_job(
                             checkpoint_db_path=resolved_ws / "db" / "checkpoints.sqlite",
                             proxy_cfg=proxy_cfg,
                             remote_root=openlist_root,
+                            on_stage=_on_batch_stage,
                         )
+                        update_pipeline_state(pipeline_state, completed="batch_sync")
                         _append_log(
                             pipeline_logs,
                             "OK",
                             f"批次 {batch_id} 执行完成（status={summary.status}，成功 {len(summary.succeeded_ids)}，失败 {len(summary.failed_ids)}），请清空暂存目录以放行下一批。",
                         )
                     except Exception as exc:
+                        update_pipeline_state(pipeline_state, failed="batch_sync")
                         _append_log(pipeline_logs, "ERROR", f"批次 {batch_id} 执行异常：{exc}")
+        elif total_new_datasets > 0:
+            update_pipeline_state(pipeline_state, completed="batch_sync")
 
-        _append_log(pipeline_logs, "INFO", "本轮自动论文采集与 AI 挖掘任务已结束。")
+        pending_now = len(list(session.exec(select(Dataset).where(Dataset.status == "pending")).all()))
+        _append_log(pipeline_logs, "INFO", f"本轮自动论文采集与 AI 挖掘任务已结束（新增 {total_new_datasets} 份，待下载队列 {pending_now}/5）。")
+        update_pipeline_state(
+            pipeline_state,
+            running=False,
+            active_stage=None,
+            detail=f"本轮完成：新增 {total_new_datasets} 份数据集（当前待下载队列 {pending_now}/5）",
+        )
 
 
 @router.post("/fetch", status_code=202)
@@ -288,6 +419,7 @@ def trigger_fetch_papers(
         storage=getattr(request.app.state, "storage", None),
         openlist_root=getattr(request.app.state, "openlist_root", "/ts_dataset_mirror"),
         pipeline_logs=pipeline_logs,
+        pipeline_state=getattr(request.app.state, "pipeline_state", None),
     )
     return {
         "job_id": job_id,

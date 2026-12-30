@@ -248,3 +248,22 @@ def test_tc_t65_ep_005_pipeline_live_logs_partial_renders_and_escapes_xss(env: d
     assert "openalex_iclr" in filled_resp.text
     assert "<script>alert('live-xss')</script>" not in filled_resp.text
     assert "&lt;script&gt;" in filled_resp.text
+
+
+def test_tc_t65_ep_006_pipeline_state_and_clear_stale_endpoint(env: dict[str, Any]) -> None:
+    """TC-T65-EP-006 [EP/状态监控] GET /api/pipeline/state 返回实时步骤高亮态；POST /api/pipeline/clear-stale 清理未运行批次与日志。"""
+    with Session(env["engine"]) as session:
+        session.add(BatchJob(batch_id="stale_1", thread_id="lg_stale_1", target_size=5, status="planning", staging_cleared=False))
+        session.commit()
+    env["app"].state.pipeline_logs.append("[12:00:00] [INFO] stale log")
+    env["app"].state.pipeline_state["completed_stages"].append("fetch_papers")
+
+    st = env["client"].get("/api/pipeline/state")
+    assert st.status_code == 200
+    assert "fetch_papers" in st.json()["completed_stages"]
+
+    cleared = env["client"].post("/api/pipeline/clear-stale", json={"clear_fetched_papers": False})
+    assert cleared.status_code == 200
+    assert cleared.json()["removed_batches"] == 1
+    assert list(env["app"].state.pipeline_logs) == []
+    assert env["app"].state.pipeline_state["completed_stages"] == []

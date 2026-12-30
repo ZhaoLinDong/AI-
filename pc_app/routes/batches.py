@@ -16,6 +16,7 @@ from pc_app.pipeline.batch_graph import (
     pause_cleanup_and_verify_empty,
     run_batch,
 )
+from pc_app.routes.papers import update_pipeline_state
 from shared.errors import ResourceNotFoundProblem, StagingNotEmptyProblem, ValidationProblem
 
 router = APIRouter(tags=["batches"])
@@ -48,6 +49,7 @@ def _run_batch_background(
     proxy_cfg: Any,
     remote_root: str = "/ts_dataset_mirror",
     pipeline_logs: deque[str] | None = None,
+    pipeline_state: dict[str, Any] | None = None,
 ) -> None:
     def _log(level: str, msg: str) -> None:
         if pipeline_logs is not None:
@@ -55,8 +57,34 @@ def _run_batch_background(
 
     if storage is None or ai_client is None:
         _log("WARN", f"批次 {batch_id} 未启动：缺少 OpenList 存储或大模型配置。")
+        update_pipeline_state(
+            pipeline_state,
+            running=False,
+            active_stage=None,
+            failed="plan_batch",
+            detail=f"批次 {batch_id} 未启动：请检查 OpenList 密码与大模型 API Key",
+        )
         return
+
+    update_pipeline_state(
+        pipeline_state,
+        reset=True,
+        running=True,
+        active_stage="check_gate",
+        detail=f"开始执行批次 {batch_id}（{len(dataset_ids)} 份数据集）...",
+    )
     _log("INFO", f"开始执行批次 {batch_id}，包含数据集 IDs={dataset_ids}...")
+
+    def _on_stage(node_id: str, st_kind: str, msg: str) -> None:
+        if st_kind == "active":
+            update_pipeline_state(pipeline_state, active_stage=node_id, detail=msg)
+            _log("INFO", f"[DAG:{node_id}] {msg}")
+        elif st_kind == "completed":
+            update_pipeline_state(pipeline_state, completed=node_id, detail=msg)
+        elif st_kind == "failed":
+            update_pipeline_state(pipeline_state, failed=node_id, detail=msg)
+            _log("ERROR", f"[DAG:{node_id}] {msg}")
+
     with Session(engine) as session:
         try:
             summary = run_batch(
@@ -70,13 +98,26 @@ def _run_batch_background(
                 checkpoint_db_path=workspace_dir / "db" / "checkpoints.sqlite",
                 proxy_cfg=proxy_cfg,
                 remote_root=remote_root,
+                on_stage=_on_stage,
             )
             _log(
                 "OK",
                 f"批次 {batch_id} 完成（status={summary.status}，成功 {len(summary.succeeded_ids)}，失败 {len(summary.failed_ids)}）。",
             )
+            update_pipeline_state(
+                pipeline_state,
+                running=False,
+                active_stage=None,
+                detail=f"批次 {batch_id} 已结束（成功 {len(summary.succeeded_ids)} / 失败 {len(summary.failed_ids)}）",
+            )
         except Exception as exc:
             _log("ERROR", f"批次 {batch_id} 执行失败：{exc}")
+            update_pipeline_state(
+                pipeline_state,
+                running=False,
+                active_stage=None,
+                detail=f"批次 {batch_id} 执行异常：{exc}",
+            )
             return
 
 
@@ -193,6 +234,7 @@ def trigger_batch(
         request.app.state.proxy_cfg,
         getattr(request.app.state, "openlist_root", "/ts_dataset_mirror"),
         getattr(request.app.state, "pipeline_logs", None),
+        getattr(request.app.state, "pipeline_state", None),
     )
     return {
         "batch_id": batch_id,

@@ -467,11 +467,18 @@ def run_batch(
     verifier: Callable[[AcquireArtifact, list[str]], VerificationResult] | None = None,
     upload_retry_wait_seconds: float = 0.0,
     remote_root: str = "/ts_dataset_mirror",
+    on_stage: Callable[[str, str, str], None] | None = None,
 ) -> BatchRunSummary:
+    def _emit(node_id: str, status: str, detail: str = "") -> None:
+        if on_stage is not None:
+            on_stage(node_id, status, detail)
+
     staging_dir.mkdir(parents=True, exist_ok=True)
     thread_id = f"lg_{batch_id}"
 
+    _emit("check_gate", "active", f"校验暂存目录空门禁：{staging_dir}")
     if any(p.name != ".gitkeep" for p in staging_dir.iterdir()):
+        _emit("check_gate", "failed", "暂存目录非空，已阻断新批次启动")
         return BatchRunSummary(
             batch_id=batch_id,
             thread_id=thread_id,
@@ -481,6 +488,7 @@ def run_batch(
             staging_cleared=False,
             gate_blocked=True,
         )
+    _emit("check_gate", "completed", "暂存目录为空（0 B），放行本批次")
 
     ds_rows: list[Dataset] = []
     for ds_id in dataset_ids:
@@ -507,6 +515,7 @@ def run_batch(
     verify_runner = verifier or verify_checkpoint
 
     def _plan_node(_state: BatchGraphState) -> dict[str, Any]:
+        _emit("plan_batch", "active", f"独立 AI 会话规划批次 {batch_id}（{len(ds_dtos)} 份数据集）...")
         plan = plan_batch_tasks(batch_id, ds_dtos, ai_client, retry_wait_seconds=0.0)
         item_map: dict[int, int] = {}
         for task in plan.tasks:
@@ -525,6 +534,7 @@ def run_batch(
         assert batch_row is not None
         batch_row.status = "running"
         db.commit()
+        _emit("plan_batch", "completed", f"批次 {batch_id} 规划完成，共 {len(plan.tasks)} 个检查点")
         return {
             "plan": plan.model_dump(),
             "item_ids": item_map,
@@ -541,11 +551,15 @@ def run_batch(
 
     def _run_acquire(state: BatchGraphState, branch: str) -> dict[str, Any]:
         task = _current_task(state)
+        node_name = "exec_code_build" if branch == "code_build" else "exec_download"
+        _emit("route_branch", "completed", f"分流至 {branch}：{task.slug}")
+        _emit(node_name, "active", f"正在获取数据集：{task.slug}（第 {state.get('retry_count', 0) + 1} 次尝试）")
         try:
             if branch == "code_build":
                 artifact = build_runner(task, staging_dir, proxy_cfg, ai_client)
             else:
                 artifact = dl_runner(task, staging_dir, proxy_cfg)
+            _emit(node_name, "completed", f"本地产物已就绪：{task.slug}")
             return {
                 "current_artifact": artifact.model_dump(mode="json"),
                 "last_error": "",
@@ -555,6 +569,7 @@ def run_batch(
                 raise
             next_retry = state.get("retry_count", 0) + 1
             reason = sanitize_error_reason(exc.args[0] if exc.args else str(exc))
+            _emit(node_name, "failed", f"{task.slug} 第 {next_retry} 次尝试失败：{reason}")
             item_id = (state.get("item_ids") or {}).get(task.dataset_id)
             if item_id is not None:
                 item_row = db.get(BatchItem, item_id)
@@ -571,14 +586,17 @@ def run_batch(
         if state.get("last_error"):
             return {}
         task = _current_task(state)
+        _emit("verify_checkpoint", "active", f"检查点校验（体积/SHA256/扩展名）：{task.slug}")
         raw_art = state.get("current_artifact")
         if not raw_art:
             next_retry = state.get("retry_count", 0) + 1
+            _emit("verify_checkpoint", "failed", f"{task.slug} 缺少待校验产物")
             return {"retry_count": next_retry, "last_error": "缺少待校验产物"}
         artifact = AcquireArtifact.model_validate(raw_art)
         ver = verify_runner(artifact, task.expected_extensions)
         if not ver.passed:
             next_retry = state.get("retry_count", 0) + 1
+            _emit("verify_checkpoint", "failed", f"{task.slug} 校验未通过：{ver.failure_reason}")
             item_id = (state.get("item_ids") or {}).get(task.dataset_id)
             if item_id is not None:
                 item_row = db.get(BatchItem, item_id)
@@ -589,6 +607,7 @@ def run_batch(
                 "retry_count": next_retry,
                 "last_error": sanitize_error_reason(ver.failure_reason),
             }
+        _emit("verify_checkpoint", "completed", f"{task.slug} 校验通过（{ver.file_size} B）")
         return {
             "last_error": "",
             "current_artifact": {
@@ -600,6 +619,7 @@ def run_batch(
 
     def _push_node(state: BatchGraphState) -> dict[str, Any]:
         task = _current_task(state)
+        _emit("push_via_openlist", "active", f"国内网上传至百度网盘 SVIP 并同步三文档：{task.slug}")
         art = state.get("current_artifact") or {}
         local_path = Path(art["local_path"])
         item_id = (state.get("item_ids") or {})[task.dataset_id]
@@ -641,8 +661,10 @@ def run_batch(
                     except Exception:
                         db.rollback()
                         raise
+            _emit("push_via_openlist", "completed", f"已上传 SVIP 并同步权威清单：{task.slug}")
             return {"succeeded_ids": [*state.get("succeeded_ids", []), task.dataset_id]}
         except (StorageError, DocSyncPublishError) as exc:
+            _emit("record_failure", "failed", f"{task.slug} 网盘上传失败：{exc}")
             record_terminal_failure(
                 dataset_id=task.dataset_id,
                 item_id=item_id,
@@ -657,6 +679,7 @@ def run_batch(
 
     def _failure_node(state: BatchGraphState) -> dict[str, Any]:
         task = _current_task(state)
+        _emit("record_failure", "failed", f"{task.slug} 3 次重试均失败，已强同步《失败记录.md》")
         item_id = (state.get("item_ids") or {})[task.dataset_id]
         record_terminal_failure(
             dataset_id=task.dataset_id,
@@ -671,6 +694,7 @@ def run_batch(
         return {"failed_ids": [*state.get("failed_ids", []), task.dataset_id]}
 
     def _pause_node(_state: BatchGraphState) -> dict[str, Any]:
+        _emit("pause_and_cleanup", "active", "本批次 5 份检查点已收官，已暂停等待清空本地暂存目录")
         batch_row = db.get(BatchJob, batch_id)
         if batch_row is not None:
             batch_row.status = "paused_cleanup"

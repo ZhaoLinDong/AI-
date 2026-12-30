@@ -100,7 +100,7 @@ class AIProviderFactory:
             timeout=timeout,
         )
         raw_openai = openai.OpenAI(api_key=api_key, base_url=base_url, http_client=http_client)
-        patched = instructor.from_openai(raw_openai)
+        patched = instructor.from_openai(raw_openai, mode=instructor.Mode.JSON)
         return InstructorAIClient(client=patched, http_client=http_client, model=model)
 
     @classmethod

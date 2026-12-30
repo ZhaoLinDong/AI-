@@ -8,11 +8,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, File, Form, Query, Request, UploadFile
+from fastapi import APIRouter, Body, File, Form, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from markdown_it import MarkdownIt
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from sqlmodel import Session, select
 
 from pc_app.db import BatchItem, BatchJob, Dataset, DatasetAlias, FailureLog, Paper, SyncCursor
@@ -33,6 +33,7 @@ from pc_app.routes.datasets import (
     build_dataset_dto,
     query_datasets,
 )
+from pc_app.routes.papers import create_pipeline_state
 from pc_app.routes.settings import (
     DOC_FILES,
     _DEFAULT_PROBE_URL,
@@ -493,6 +494,7 @@ def pipeline_page(request: Request) -> HTMLResponse:
     dag_data = export_graph_dag_json(build_batch_graph())
     with Session(request.app.state.engine) as session:
         pending_count = len(list(session.exec(select(Dataset).where(Dataset.status == "pending")).all()))
+        fetched_papers_count = len(list(session.exec(select(Paper).where(Paper.status == "fetched")).all()))
         staging = get_staging_status(request.app.state.staging_dir, db=session)
         latest_batch = session.exec(select(BatchJob).order_by(BatchJob.created_at.desc())).first()
         latest_items: list[dict[str, Any]] = []
@@ -536,14 +538,86 @@ def pipeline_page(request: Request) -> HTMLResponse:
             "dag_data": dag_data,
             "graph_json_str": json.dumps(dag_data, ensure_ascii=False),
             "pending_count": pending_count,
+            "fetched_papers_count": fetched_papers_count,
             "staging": staging,
             "latest_batch": latest_batch,
             "latest_items": latest_items,
             "initial_log_ctx": initial_log_ctx,
             "live_logs": list(getattr(request.app.state, "pipeline_logs", [])),
+            "pipeline_state": getattr(request.app.state, "pipeline_state", create_pipeline_state()),
             "health": health,
         },
     )
+
+
+class ClearStalePipelineRequest(BaseModel):
+    clear_fetched_papers: bool = False
+
+
+@router.get("/api/pipeline/state")
+def pipeline_live_state(request: Request) -> dict[str, Any]:
+    state = getattr(request.app.state, "pipeline_state", create_pipeline_state())
+    with Session(request.app.state.engine) as session:
+        pending_count = len(list(session.exec(select(Dataset).where(Dataset.status == "pending")).all()))
+        fetched_papers_count = len(list(session.exec(select(Paper).where(Paper.status == "fetched")).all()))
+        staging = get_staging_status(request.app.state.staging_dir, db=session)
+        latest_batch = session.exec(select(BatchJob).order_by(BatchJob.created_at.desc())).first()
+    return {
+        "running": bool(state.get("running", False)),
+        "active_stage": state.get("active_stage"),
+        "completed_stages": list(state.get("completed_stages") or []),
+        "failed_stages": list(state.get("failed_stages") or []),
+        "current_detail": str(state.get("current_detail") or ""),
+        "updated_at": str(state.get("updated_at") or ""),
+        "pending_count": pending_count,
+        "fetched_papers_count": fetched_papers_count,
+        "staging_empty": staging.is_empty,
+        "latest_batch_status": latest_batch.status if latest_batch is not None else "空闲等待",
+        "llm_configured": request.app.state.ai_client is not None,
+    }
+
+
+@router.post("/api/pipeline/clear-stale")
+def clear_stale_pipeline(
+    request: Request,
+    payload: ClearStalePipelineRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    clear_papers = bool(payload.clear_fetched_papers) if payload is not None else False
+    removed_batches = 0
+    cleared_papers = 0
+
+    with Session(request.app.state.engine) as session:
+        stale_batches = list(session.exec(select(BatchJob).where(BatchJob.status == "planning")).all())
+        for job in stale_batches:
+            for item in session.exec(select(BatchItem).where(BatchItem.batch_id == job.batch_id)).all():
+                session.delete(item)
+            session.delete(job)
+            removed_batches += 1
+
+        if clear_papers:
+            fetched_rows = list(session.exec(select(Paper).where(Paper.status == "fetched")).all())
+            for p in fetched_rows:
+                session.delete(p)
+                cleared_papers += 1
+
+        if removed_batches or cleared_papers:
+            session.commit()
+
+    logs = getattr(request.app.state, "pipeline_logs", None)
+    if logs is not None:
+        logs.clear()
+
+    state = getattr(request.app.state, "pipeline_state", None)
+    if state is not None and not state.get("running", False):
+        fresh = create_pipeline_state()
+        state.clear()
+        state.update(fresh)
+
+    return {
+        "removed_batches": removed_batches,
+        "cleared_papers": cleared_papers,
+        "logs_cleared": True,
+    }
 
 
 @router.get("/partials/pipeline/live-logs", response_class=HTMLResponse)

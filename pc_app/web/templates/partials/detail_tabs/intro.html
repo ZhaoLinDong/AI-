@@ -1,0 +1,24 @@
+<div class="prose-ts">
+  <h2 style="margin-top:0;">数据集介绍</h2>
+  {% if summary_html %}
+  <div>{{ summary_html|safe }}</div>
+  {% else %}
+  <p class="text-muted">数据集简介待补全，等待独立 AI 定时联网检索或通过右上角「编辑」手动补充。</p>
+  {% endif %}
+
+  <h3>核心字段与校验清单</h3>
+  <table>
+    <thead>
+      <tr>
+        <th style="width:220px;">属性</th>
+        <th style="width:320px;">值</th>
+        <th>说明</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td>原始获取链接</td><td style="word-break:break-all;">{{ ds.access_url or "暂无" }}</td><td>{{ ds.access_method }}</td></tr>
+      <tr><td>镜像网盘路径</td><td style="word-break:break-all;">{{ ds.mirror_path or "尚未上传" }}</td><td>状态：{{ ds.status }}</td></tr>
+      <tr><td>完整性校验（SHA256）</td><td style="word-break:break-all;">{{ ds.sha256 or "待校验" }}</td><td>体积：{{ ds.file_size }} Bytes</td></tr>
+    </tbody>
+  </table>
+</div>

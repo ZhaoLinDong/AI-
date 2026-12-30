@@ -1,0 +1,11 @@
+# 时序预测数据集已下载台账（TS-MIRROR）
+
+> 生成时间：{{ generated_at }} ｜ 已入库可用：{{ downloaded | length }} 份
+
+| 数据集名称 | Slug | 镜像下载地址（百度网盘 SVIP） | 下载完成时间 | 文件大小(B) | SHA256 | 所属领域 |
+| :--- | :--- | :--- | :---: | ---: | :--- | :--- |
+{% if downloaded %}{% for ds in downloaded -%}
+| {{ ds.name | md_cell }} | {{ ds.slug | md_cell }} | {{ ds.mirror_path | md_cell }} | {{ ds.downloaded_at | md_cell }} | {{ ds.file_size }} | {{ ds.sha256 | md_cell }} | {{ ds.domain | md_cell }} |
+{% endfor %}{% else -%}
+| 暂无已下载数据集 | - | - | - | 0 | - | - |
+{% endif %}

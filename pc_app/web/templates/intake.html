@@ -1,0 +1,123 @@
+{% extends "base.html" %}
+{% block title %}人工入库与 PDF 挖掘 · TS-MIRROR{% endblock %}
+
+{% block content %}
+<div class="ts-container" style="padding-top:22px;padding-bottom:40px;">
+  <section class="ts-card" style="min-height:64px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px;">
+    <div style="display:flex;align-items:center;gap:16px;font-size:13.5px;">
+      <span style="font-weight:700;">代码确定性去重库规模</span>
+      <span class="ts-pill ts-pill--ok">{{ canonical_count }} 主干</span>
+      <span class="ts-pill">{{ alias_count }} 别名</span>
+      <span class="text-muted">待下载批次进度：{{ pending_count }} / 5</span>
+    </div>
+    <div style="display:flex;gap:12px;">
+      <form hx-post="/api/papers/import" hx-encoding="multipart/form-data" hx-swap="none" style="display:inline-flex;align-items:center;gap:8px;">
+        <label class="btn-solid btn-solid--secondary btn-solid--sm" style="cursor:pointer;">
+          <span>导入 .bib / .csv</span>
+          <input type="file" name="file" accept=".bib,.csv" style="display:none;" onchange="this.form.requestSubmit()" />
+        </label>
+      </form>
+      <button type="button" class="btn-solid btn-solid--positive btn-solid--sm"
+        onclick="tsPostJson('/api/datasets/dedup-check', {dry_run:true}, d => '全库去重检验完成：状态 ' + d.status + '（共 ' + d.total_datasets + ' 份）')">一键全库去重</button>
+    </div>
+  </section>
+
+  <div class="intake-grid">
+    <!-- 左栏：3 大入库通道 -->
+    <div style="display:flex;flex-direction:column;gap:16px;">
+      <!-- 通道 1：提交论文 PDF 挖掘 -->
+      <section id="pdf-channel" class="ts-card">
+        <h2 style="margin:0 0 12px;font-size:15px;font-weight:700;">通道 1 · 提交论文 PDF 独立 AI 挖掘数据集</h2>
+        <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:12px;font-size:12px;">
+          <div class="ts-pill">1. %PDF- 验真</div>
+          <div class="ts-pill">2. 章节切分</div>
+          <div class="ts-pill">3. 独立 AI JSON</div>
+          <div class="ts-pill">4. 代码判重</div>
+        </div>
+        <form hx-post="/partials/intake/pdf" hx-encoding="multipart/form-data" hx-target="#intake-preview-pane" hx-swap="innerHTML"
+          style="display:flex;flex-direction:column;gap:10px;">
+          <input type="file" name="file" accept=".pdf" required class="ts-input" style="padding-top:8px;" />
+          <div style="display:grid;grid-template-columns:2fr 1fr 90px;gap:8px;">
+            <input type="text" name="title" placeholder="论文标题（可选，默认取文件名）" class="ts-input" />
+            <input type="text" name="venue" placeholder="会议/期刊" value="ManualUpload" class="ts-input" />
+            <input type="number" name="year" value="2025" min="1900" max="2100" class="ts-input" />
+          </div>
+          <div style="display:flex;justify-content:flex-end;">
+            <button type="submit" class="btn-solid btn-solid--primary btn-solid--sm">上传并启动 PDF 挖掘</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- 通道 2：按数据集链接 / Git 仓库直接入库 -->
+      <section id="url-channel" class="ts-card">
+        <h2 style="margin:0 0 12px;font-size:15px;font-weight:700;">通道 2 · 按数据集链接 / Git 仓库双分支入库</h2>
+        <form hx-post="/partials/intake/from-url" hx-target="#intake-preview-pane" hx-swap="innerHTML"
+          style="display:flex;flex-direction:column;gap:10px;">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <input type="text" name="name" placeholder="数据集标准名（必填，如 PEMS08）" class="ts-input" />
+            <input type="text" name="aliases" placeholder="别名（逗号分隔，如 PeMS-08）" class="ts-input" />
+          </div>
+          <input type="url" name="source_url" placeholder="直链或 Git 仓库地址（必填，如 https://github.com/...）" class="ts-input" />
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+            <label class="ts-card" style="padding:10px 12px;cursor:pointer;display:flex;align-items:center;gap:8px;">
+              <input type="radio" name="acquisition_type" value="direct_download" checked />
+              <span style="font-size:13px;">分支 A：直接下载（direct_download）</span>
+            </label>
+            <label class="ts-card" style="padding:10px 12px;cursor:pointer;display:flex;align-items:center;gap:8px;">
+              <input type="radio" name="acquisition_type" value="code_build" />
+              <span style="font-size:13px;">分支 B：代码仓库构建（code_build）</span>
+            </label>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <label style="display:inline-flex;align-items:center;gap:8px;font-size:12.5px;color:#CFD6DF;">
+              <input type="checkbox" name="run_immediately" value="true" />
+              <span>跳过满 5 份等待，立即单点入库</span>
+            </label>
+            <button type="submit" class="btn-solid btn-solid--positive btn-solid--sm">判重并登记入库</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- 通道 3：人工手工登记 -->
+      <section id="manual-channel" class="ts-card">
+        <h2 style="margin:0 0 12px;font-size:15px;font-weight:700;">通道 3 · 人工手工登记数据集</h2>
+        <form hx-post="/partials/intake/manual" hx-target="#intake-preview-pane" hx-swap="innerHTML"
+          style="display:flex;flex-direction:column;gap:10px;">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <input type="text" name="name" placeholder="数据集名称（必填）" class="ts-input" />
+            <select name="domain" class="ts-select">
+              <option value="待补全">所属领域（待补全）</option>
+              {% for d in domains %}
+              <option value="{{ d }}">{{ d }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <select name="acquisition_type" class="ts-select">
+              <option value="manual_or_unknown">人工/私有归档（manual_or_unknown）</option>
+              <option value="direct_download">直接下载（direct_download）</option>
+              <option value="code_build">代码构建（code_build）</option>
+            </select>
+            <input type="text" name="access_method" placeholder="获取方式说明（必填）" class="ts-input" />
+          </div>
+          <input type="text" name="access_url" placeholder="原始链接（可选）" class="ts-input" />
+          <div style="display:flex;justify-content:flex-end;">
+            <button type="submit" class="btn-solid btn-solid--secondary btn-solid--sm">提交人工登记</button>
+          </div>
+        </form>
+      </section>
+    </div>
+
+    <!-- 右栏：实时代码判重与 AI JSON 预览区 -->
+    <section class="ts-card" style="min-height:628px;display:flex;flex-direction:column;gap:16px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #343A46;padding-bottom:12px;">
+        <h2 style="margin:0;font-size:15px;font-weight:700;">实时代码判重与 Instructor JSON 预览</h2>
+        <span class="ts-pill">单篇零历史 · 确定性去重</span>
+      </div>
+      <div id="intake-preview-pane">
+        {% include "partials/intake_preview.html" %}
+      </div>
+    </section>
+  </div>
+</div>
+{% endblock %}

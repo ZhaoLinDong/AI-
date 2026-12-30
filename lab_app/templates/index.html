@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="ts-mirror">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TS-MIRROR · 实验室只读数据集接口大全</title>
+  <link rel="stylesheet" href="/static/css/app.css" />
+  <link rel="stylesheet" href="/static/css/ts-mirror.css" />
+  <script src="/static/vendor/alpine.min.js" defer></script>
+  <script src="/static/vendor/highlight.min.js" defer></script>
+</head>
+<body>
+  <header class="ts-topbar">
+    <div class="ts-topbar-inner">
+      <div style="display:flex;align-items:center;gap:14px;">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2 5.5A2.5 2.5 0 0 1 4.5 3H11v17H4.5A2.5 2.5 0 0 0 2 22.5V5.5Z"/>
+          <path d="M22 5.5A2.5 2.5 0 0 0 19.5 3H13v17h6.5a2.5 2.5 0 0 1 2.5 2.5V5.5Z"/>
+        </svg>
+        <strong style="letter-spacing:2px;">TS-MIRROR · 实验室只读接口大全</strong>
+      </div>
+      <div style="display:flex;align-items:center;gap:12px;">
+        <span class="topbar-telemetry">
+          <span class="telemetry-item">
+            <span class="telemetry-dot {% if openlist_ok %}telemetry-dot--ok{% else %}telemetry-dot--err{% endif %}"></span>
+            <span class="{% if openlist_ok %}text-ok{% else %}text-err{% endif %}">{% if openlist_ok %}SVIP 直连就绪{% else %}OpenList 离线{% endif %}</span>
+          </span>
+          <span class="telemetry-sep">|</span>
+          <span class="text-ok">可拉取 {{ datasets|length }} 份</span>
+        </span>
+        <a href="/docs" class="btn-solid btn-solid--primary btn-solid--sm">Swagger /docs</a>
+        <a href="/openapi.json" class="btn-solid btn-solid--secondary btn-solid--sm">OpenAPI JSON</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="ts-container" style="padding-top:24px;padding-bottom:40px;">
+    {% if degraded_reason %}
+    <div class="ts-card" style="background:#302125;border-color:#8B3D47;margin-bottom:16px;">
+      <span class="text-err">{{ degraded_reason }}</span>
+    </div>
+    {% endif %}
+
+    <div class="settings-grid">
+      <section class="ts-card" style="display:flex;flex-direction:column;gap:12px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <h1 style="margin:0;font-size:16px;font-weight:700;">免翻墙只读接口速查（127.0.0.1:8100）</h1>
+          <span class="ts-pill ts-pill--ok">本机关机仍可 7×24h 使用</span>
+        </div>
+        <div class="ts-card" style="padding:10px 12px;background:#1B1E24;font-size:13px;">
+          <strong class="text-ok">GET /api/datasets?status=downloaded&amp;refresh=false</strong>
+          <div class="text-muted">返回百度网盘权威清单全部可下载数据集（含 SHA256 与 8 核心字段）</div>
+        </div>
+        <div class="ts-card" style="padding:10px 12px;background:#1B1E24;font-size:13px;">
+          <strong class="text-ok">POST /api/datasets/diff</strong>
+          <div class="text-muted">传入本地已有数据集名称列表，一键返回归一化缺失差集</div>
+        </div>
+        <div class="ts-card" style="padding:10px 12px;background:#1B1E24;font-size:13px;">
+          <strong class="text-ok">GET /api/datasets/search?q=ett-h1</strong>
+          <div class="text-muted">按标准名、归一化别名与中文领域精准映射拉取端点</div>
+        </div>
+        <div class="ts-card" style="padding:10px 12px;background:#1B1E24;font-size:13px;">
+          <strong class="text-ok">POST /api/datasets/{name_or_id}/pull</strong>
+          <div class="text-muted">经本地 OpenList 走 SVIP 满速下载 .part → 核验 SHA256 → 原子落盘</div>
+        </div>
+        <div class="ts-card" style="padding:10px 12px;background:#1B1E24;font-size:13px;">
+          <strong class="text-ok">GET /api/datasets/{name_or_id}/download</strong>
+          <div class="text-muted">流式下载并支持 Range 断点续传（206 Partial Content）</div>
+        </div>
+      </section>
+
+      <section class="ts-card" x-data="{ tab: 'python' }">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn-solid btn-solid--xs" :class="tab === 'python' ? 'btn-solid--primary' : 'btn-solid--secondary'" @click="tab = 'python'">Python httpx</button>
+            <button type="button" class="btn-solid btn-solid--xs" :class="tab === 'curl' ? 'btn-solid--primary' : 'btn-solid--secondary'" @click="tab = 'curl'">cURL Shell</button>
+          </div>
+          <span class="text-muted" style="font-size:12px;">仅监听本机回环 127.0.0.1:8100</span>
+        </div>
+
+        <div class="prose-ts" x-show="tab === 'python'">
+          <pre><code class="language-python">import httpx
+
+BASE = "http://127.0.0.1:8100"
+diff = httpx.post(f"{BASE}/api/datasets/diff", json={"local_dataset_names": []}).json()
+resp = httpx.post(f"{BASE}/api/datasets/etth1/pull", json={"target_dir": "/data/lab_ts/etth1"}, timeout=600)
+resp.raise_for_status()
+print(resp.json()["saved_path"])</code></pre>
+        </div>
+        <div class="prose-ts" x-show="tab === 'curl'">
+          <pre><code class="language-bash">curl -s http://127.0.0.1:8100/api/datasets
+curl -X POST http://127.0.0.1:8100/api/datasets/etth1/pull \
+  -H "Content-Type: application/json" \
+  -d '{"target_dir": "/data/lab_ts/etth1", "verify_sha256": true}'</code></pre>
+        </div>
+      </section>
+    </div>
+
+    <section class="ts-card" style="margin-top:20px;">
+      <h2 style="margin:0 0 12px;font-size:15px;font-weight:700;">当前可拉取时序数据集清单（{{ datasets|length }}）</h2>
+      {% if datasets %}
+      <div class="prose-ts">
+        <table>
+          <thead>
+            <tr>
+              <th>名称</th>
+              <th>Slug / 别名</th>
+              <th>所属领域</th>
+              <th>体积</th>
+              <th>拉取端点</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for ds in datasets %}
+            <tr>
+              <td style="font-weight:600;">{{ ds.name }}</td>
+              <td><code>{{ ds.slug }}</code>{% if ds.aliases %} · {{ ds.aliases|join(", ") }}{% endif %}</td>
+              <td>{{ ds.domain }}</td>
+              <td>{{ ds.file_size }} B</td>
+              <td><code>/api/datasets/{{ ds.slug }}/pull</code></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <p class="text-muted" style="font-size:13px;">当前权威清单暂无已归档数据集。</p>
+      {% endif %}
+    </section>
+  </main>
+
+  <script>
+    document.addEventListener("DOMContentLoaded", function () {
+      if (window.hljs && typeof window.hljs.highlightAll === "function") {
+        window.hljs.highlightAll();
+      }
+    });
+  </script>
+</body>
+</html>

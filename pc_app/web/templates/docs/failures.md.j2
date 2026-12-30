@@ -1,0 +1,13 @@
+# 时序预测数据集失败重试记录（TS-MIRROR）
+
+> 生成时间：{{ generated_at }} ｜ 失败记录总数：{{ failures | length }} 条
+
+{% if failures -%}
+| 失败时间 | 数据集名称 | 任务项 ID | 重试次数 | 失败原因 | 是否已修复 |
+| :---: | :--- | :---: | :---: | :--- | :---: |
+{% for log in failures -%}
+| {{ log.failed_at | md_cell }} | {{ log.dataset_name | md_cell }} | {{ log.item_id }} | {{ log.retry_count }} | {{ log.error_reason | md_cell }} | {{ "已修复" if log.resolved else "未修复" }} |
+{% endfor -%}
+{% else -%}
+暂无失败记录。
+{% endif %}

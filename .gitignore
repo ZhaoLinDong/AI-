@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+
+# Secrets & local runtime data
+.env
+.env.local
+workspace_data/db/*.db
+workspace_data/db/*.db-shm
+workspace_data/db/*.db-wal
+workspace_data/db/*.sqlite*
+workspace_data/raw_pdfs/*
+!workspace_data/raw_pdfs/.gitkeep
+workspace_data/staging_datasets/*
+!workspace_data/staging_datasets/.gitkeep
+workspace_data/docs/*
+!workspace_data/docs/.gitkeep
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

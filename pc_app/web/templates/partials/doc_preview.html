@@ -1,0 +1,9 @@
+<div>
+  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;font-size:12.5px;">
+    <strong>{{ filename }}（单一权威源只读预览）</strong>
+    <span class="text-muted">最后同步：{{ synced_at }}</span>
+  </div>
+  <div class="prose-ts" style="background:#181B20;border:1px solid #343A46;border-radius:8px;padding:16px;max-height:360px;overflow:auto;">
+    {{ rendered_html|safe }}
+  </div>
+</div>

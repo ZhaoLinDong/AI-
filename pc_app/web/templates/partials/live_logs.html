@@ -1,0 +1,16 @@
+<div
+  hx-get="/partials/pipeline/live-logs"
+  hx-trigger="every 3s"
+  hx-swap="outerHTML"
+>
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+    <strong style="font-size:13px;">实时采集与 AI 挖掘执行日志（每 3 秒自动刷新）</strong>
+    <span class="text-muted" style="font-size:12px;">共 {{ live_logs|length }} 条记录</span>
+  </div>
+  {% if live_logs %}
+  <pre class="log-terminal" style="margin:0;max-height:300px;overflow-y:auto;white-space:pre-wrap;">{% for line in live_logs %}{{ line }}
+{% endfor %}</pre>
+  {% else %}
+  <p class="text-muted" style="font-size:13px;margin:14px 0;">暂无实时执行日志，点击左侧「立即拉取新论文」即可开始自动采集与 AI 数据集挖掘，或切换上方标签预览三份单一权威源同步文档。</p>
+  {% endif %}
+</div>

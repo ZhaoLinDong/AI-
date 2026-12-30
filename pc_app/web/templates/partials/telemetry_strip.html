@@ -1,0 +1,15 @@
+<a href="/settings" class="topbar-telemetry" title="点击进入系统设置与连通自检">
+  <span class="telemetry-item">
+    <span class="telemetry-dot {% if health.proxy_ok %}telemetry-dot--ok{% else %}telemetry-dot--err{% endif %}"></span>
+    <span class="{% if health.proxy_ok %}text-ok{% else %}text-err{% endif %}">
+      {% if health.proxy_ok %}VPN :{{ health.proxy_port }}{% else %}VPN 断连{% endif %}
+    </span>
+  </span>
+  <span class="telemetry-sep">|</span>
+  <span class="telemetry-item">
+    <span class="telemetry-dot {% if health.openlist_ok %}telemetry-dot--ok{% else %}telemetry-dot--err{% endif %}"></span>
+    <span class="{% if health.openlist_ok %}text-ok{% else %}text-err{% endif %}">
+      {% if health.openlist_ok %}SVIP 已挂载{% else %}SVIP 离线{% endif %}
+    </span>
+  </span>
+</a>

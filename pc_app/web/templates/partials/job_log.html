@@ -1,0 +1,37 @@
+<div style="display:flex;flex-direction:column;gap:8px;">
+  <div style="display:flex;align-items:center;justify-content:space-between;font-size:13px;">
+    <strong>检查点 #{{ item.item_id }} · {{ dataset_name }}（分支：{{ item.branch_type }}）</strong>
+    <span class="{% if item.checkpoint_ok %}text-ok{% else %}text-err{% endif %}">
+      {% if item.checkpoint_ok %}校验通过 · 重试 {{ item.retry_count }} 次{% else %}失败 · 已重试 {{ item.retry_count }} 次{% endif %}
+    </span>
+  </div>
+
+  <details class="ts-card" style="padding:10px 14px;">
+    <summary style="cursor:pointer;font-size:13px;font-weight:600;">Step 1 · 数据获取与分支执行（{{ item.branch_type }}）</summary>
+    <div class="log-terminal" style="margin-top:8px;">
+      [INFO] batch={{ item.batch_id }} dataset={{ dataset_name }} branch={{ item.branch_type }} retries={{ item.retry_count }}
+    </div>
+  </details>
+
+  {% if not item.checkpoint_ok %}
+  <details open class="ts-card" style="padding:10px 14px;border-color:#8B3D47;background:#2A1F23;">
+    <summary class="text-err" style="cursor:pointer;font-size:13px;font-weight:700;">Step 2 · 检查点校验失败详情（自动展开）</summary>
+    <div class="log-terminal" style="margin-top:8px;">
+      {% if failure_logs %}
+        {% for log in failure_logs %}
+        <div class="text-err">[ERR] {{ log.failed_at }} (retry={{ log.retry_count }}): {{ log.error_reason }}</div>
+        {% endfor %}
+      {% else %}
+        <div class="text-muted">暂无异常日志详情记录。</div>
+      {% endif %}
+    </div>
+  </details>
+  {% else %}
+  <details class="ts-card" style="padding:10px 14px;">
+    <summary class="text-ok" style="cursor:pointer;font-size:13px;font-weight:600;">Step 2 · 检查点完整性校验与 SVIP 上传（通过）</summary>
+    <div class="log-terminal" style="margin-top:8px;">
+      [OK] 校验通过并已同步更新权威清单与百度网盘 SVIP。
+    </div>
+  </details>
+  {% endif %}
+</div>

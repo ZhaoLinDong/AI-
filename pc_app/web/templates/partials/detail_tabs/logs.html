@@ -1,0 +1,56 @@
+<div>
+  <h2 style="margin:0 0 14px;font-size:18px;font-weight:700;">获取与构建检查点记录</h2>
+  {% if batch_items or failure_logs %}
+  <div class="prose-ts">
+    {% if batch_items %}
+    <table>
+      <thead>
+        <tr>
+          <th>批次 ID</th>
+          <th>执行分支</th>
+          <th>重试次数</th>
+          <th>校验结果</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for it in batch_items %}
+        <tr>
+          <td>{{ it.batch_id }}</td>
+          <td>{{ it.branch_type }}</td>
+          <td>{{ it.retry_count }}</td>
+          <td class="{% if it.checkpoint_ok %}text-ok{% else %}text-err{% endif %}">
+            {% if it.checkpoint_ok %}校验通过{% else %}失败{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+    {% if failure_logs %}
+    <h3>历史失败台账</h3>
+    <table>
+      <thead>
+        <tr>
+          <th>失败时间</th>
+          <th>重试次数</th>
+          <th>失败原因</th>
+          <th>已解决</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for log in failure_logs %}
+        <tr>
+          <td>{{ log.failed_at }}</td>
+          <td>{{ log.retry_count }}</td>
+          <td class="text-err">{{ log.error_reason }}</td>
+          <td>{% if log.resolved %}是{% else %}否{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </div>
+  {% else %}
+  <p class="text-muted" style="font-size:13px;">暂无获取与构建记录。</p>
+  {% endif %}
+</div>

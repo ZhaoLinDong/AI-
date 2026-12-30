@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="ts-mirror">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% block title %}TS-MIRROR · 时序预测数据集镜像站{% endblock %}</title>
+  <link rel="stylesheet" href="/static/css/app.css" />
+  <link rel="stylesheet" href="/static/css/ts-mirror.css" />
+  <script src="/static/vendor/htmx.min.js" defer></script>
+  <script src="/static/vendor/htmx-sse.min.js" defer></script>
+  <script src="/static/vendor/alpine.min.js" defer></script>
+  <script src="/static/vendor/lucide.min.js" defer></script>
+  <script src="/static/vendor/highlight.min.js" defer></script>
+  {% block extra_head %}{% endblock %}
+</head>
+<body>
+  {% block topbar %}
+  <header class="ts-topbar">
+    <div class="ts-topbar-inner">
+      <div style="display:flex;align-items:center;gap:28px;">
+        <a href="/#explorer" style="display:inline-flex;align-items:center;gap:10px;text-decoration:none;color:#FFFFFF;font-weight:700;letter-spacing:2px;">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 5.5A2.5 2.5 0 0 1 4.5 3H11v17H4.5A2.5 2.5 0 0 0 2 22.5V5.5Z"/>
+            <path d="M22 5.5A2.5 2.5 0 0 0 19.5 3H13v17h6.5a2.5 2.5 0 0 1 2.5 2.5V5.5Z"/>
+          </svg>
+          <span>TS-MIRROR</span>
+        </a>
+        <nav class="ts-nav-links" aria-label="主导航">
+          <a href="/#explorer" class="ts-nav-link {% if active_nav == 'explorer' %}ts-nav-link--active{% endif %}">数据集</a>
+          <a href="/intake" class="ts-nav-link {% if active_nav == 'intake' %}ts-nav-link--active{% endif %}">人工入库</a>
+          <a href="/pipeline" class="ts-nav-link {% if active_nav == 'pipeline' %}ts-nav-link--active{% endif %}">流水线</a>
+          <a href="/settings" class="ts-nav-link {% if active_nav == 'settings' %}ts-nav-link--active{% endif %}">系统设置</a>
+        </nav>
+      </div>
+      <div id="topbar-telemetry-slot" hx-get="/partials/status-badges" hx-trigger="every 30s" hx-swap="innerHTML">
+        {% include "partials/telemetry_strip.html" %}
+      </div>
+    </div>
+  </header>
+  {% endblock %}
+
+  <div id="ts-toast-box" class="ts-toast" style="display:none;" role="status"></div>
+
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+
+  <script>
+    window.tsToast = function (message, isError) {
+      var box = document.getElementById("ts-toast-box");
+      if (!box) return;
+      box.textContent = message;
+      box.className = isError ? "ts-toast ts-toast--err" : "ts-toast";
+      box.style.display = "block";
+      clearTimeout(window._tsToastTimer);
+      window._tsToastTimer = setTimeout(function () {
+        box.style.display = "none";
+      }, 4500);
+    };
+
+    window.tsPostJson = function (url, payload, successFormatter) {
+      return fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload || {})
+      }).then(function (resp) {
+        return resp.json().catch(function () { return {}; }).then(function (data) {
+          if (!resp.ok) {
+            window.tsToast((data && (data.detail || data.title)) || ("请求失败 HTTP " + resp.status), true);
+            return null;
+          }
+          var msg = typeof successFormatter === "function" ? successFormatter(data) : "操作已执行成功";
+          window.tsToast(msg, false);
+          return data;
+        });
+      }).catch(function (err) {
+        window.tsToast("网络请求异常：" + err, true);
+        return null;
+      });
+    };
+
+    document.addEventListener("DOMContentLoaded", function () {
+      if (window.lucide && typeof window.lucide.createIcons === "function") {
+        window.lucide.createIcons();
+      }
+      if (window.hljs && typeof window.hljs.highlightAll === "function") {
+        window.hljs.highlightAll();
+      }
+    });
+    document.body.addEventListener("htmx:afterSwap", function () {
+      if (window.lucide && typeof window.lucide.createIcons === "function") {
+        window.lucide.createIcons();
+      }
+      if (window.hljs && typeof window.hljs.highlightAll === "function") {
+        window.hljs.highlightAll();
+      }
+    });
+  </script>
+  {% block extra_scripts %}{% endblock %}
+</body>
+</html>

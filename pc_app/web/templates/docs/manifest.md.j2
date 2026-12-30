@@ -1,0 +1,11 @@
+# 时序预测数据集主干清单（TS-MIRROR）
+
+> 生成时间：{{ generated_at }} ｜ 总计：{{ total_datasets }} 份 ｜ 已入库：{{ downloaded_count }} 份
+
+| 数据集名称 | 获取方式 | 下载状态 | 镜像下载地址 | 下载完成时间 | 文件大小(B) | 所属领域 | 数据集简介 |
+| :--- | :--- | :---: | :--- | :---: | ---: | :--- | :--- |
+{% if datasets %}{% for ds in datasets -%}
+| {{ ds.name | md_cell }} | {{ ds.access_method | md_cell }} | {{ ds.status | md_cell }} | {{ ds.mirror_path | md_cell }} | {{ ds.downloaded_at | md_cell }} | {{ ds.file_size }} | {{ ds.domain | md_cell }} | {{ ds.summary | md_cell }} |
+{% endfor %}{% else -%}
+| 暂无数据集记录 | - | - | - | - | 0 | - | - |
+{% endif %}

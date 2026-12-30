@@ -1,0 +1,34 @@
+<div>
+  <h2 style="margin:0 0 14px;font-size:18px;font-weight:700;">百度网盘 SVIP 数据集文件列表</h2>
+  {% if files_error %}
+  <div class="ts-card" style="background:#302125;border-color:#8B3D47;display:flex;align-items:center;justify-content:space-between;gap:12px;">
+    <span class="text-err" style="font-size:13px;">{{ files_error }}</span>
+    <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm"
+      hx-get="/partials/datasets/{{ ds.slug }}/tab/files"
+      hx-target="#detail-tab-panel" hx-swap="innerHTML">点击重试</button>
+  </div>
+  {% elif remote_files %}
+  <div class="prose-ts">
+    <table>
+      <thead>
+        <tr>
+          <th>文件名</th>
+          <th>网盘路径</th>
+          <th>大小</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for f in remote_files %}
+        <tr>
+          <td>{{ f.name }}</td>
+          <td style="word-break:break-all;">{{ f.path }}</td>
+          <td>{{ f.size }} Bytes</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="text-muted" style="font-size:13px;">暂无已同步至百度网盘的文件记录。</p>
+  {% endif %}
+</div>

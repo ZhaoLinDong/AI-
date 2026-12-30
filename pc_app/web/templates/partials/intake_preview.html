@@ -1,0 +1,78 @@
+<div style="display:flex;flex-direction:column;gap:14px;">
+  {% if conflict %}
+  <div class="ts-card" style="background:#3B2127;border-color:#8B3D47;">
+    <div class="text-err" style="font-size:14px;font-weight:700;margin-bottom:6px;">
+      409 Conflict · 代码判重拦截（名称/别名撞库）
+    </div>
+    <p class="text-secondary" style="margin:0 0 10px;font-size:13px;">{{ conflict.detail }}</p>
+    <a href="/datasets/{{ conflict.existing_slug }}" class="btn-solid btn-solid--secondary btn-solid--sm">
+      查看已有主干：{{ conflict.existing_name }} (ID={{ conflict.existing_dataset_id }}) ›
+    </a>
+  </div>
+  {% endif %}
+
+  {% if error %}
+  <div class="ts-card" style="background:#302125;border-color:#8B3D47;">
+    <div class="text-err" style="font-size:14px;font-weight:700;margin-bottom:6px;">
+      {{ error.code }} · {{ error.title }}
+    </div>
+    <p class="text-secondary" style="margin:0 0 8px;font-size:13px;">{{ error.detail }}</p>
+    {% if error.retryable %}
+    <p class="text-muted" style="margin:0;font-size:12px;">上游服务瞬时超时，请稍后重新点击提交按钮重试。</p>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  {% if notice %}
+  <div class="ts-card" style="background:#1F2F28;border-color:#347555;">
+    <span class="text-ok" style="font-size:13.5px;font-weight:600;">{{ notice }}</span>
+  </div>
+  {% endif %}
+
+  {% if preview_items %}
+  <div class="prose-ts">
+    <table>
+      <thead>
+        <tr>
+          <th>数据集名称</th>
+          <th>判重结果</th>
+          <th>获取分支 / 详情</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in preview_items %}
+        <tr>
+          <td style="font-weight:600;">{{ item.name }}</td>
+          <td>
+            {% if item.action == "inserted" %}
+            <span class="ts-pill ts-pill--ok">新增入队</span>
+            {% else %}
+            <span class="ts-pill">跳过重复（已存在）</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if item.slug %}
+            <a href="/datasets/{{ item.slug }}" class="text-ok" style="text-decoration:none;">查看详情 ›</a>
+            {% else %}
+            <span class="text-muted">{{ item.note or "已登记" }}</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% elif not conflict and not error and not notice %}
+  <div style="text-align:center;padding:48px 16px;" class="text-muted">
+    <p style="margin:0 0 6px;font-size:14px;color:#CFD6DF;">等待左侧任一入库通道提交</p>
+    <p style="margin:0;font-size:12.5px;">上传论文 PDF、填写数据集链接或手工登记后，此处即时呈现代码去重判定与 JSON 预览。</p>
+  </div>
+  {% endif %}
+
+  {% if json_preview %}
+  <div class="prose-ts">
+    <h3 style="margin:0 0 8px;font-size:13.5px;">结构化 JSON 预览</h3>
+    <pre><code class="language-json">{{ json_preview }}</code></pre>
+  </div>
+  {% endif %}
+</div>

@@ -1,0 +1,81 @@
+{% if items %}
+<div class="cards-grid">
+  {% for ds in items %}
+  <article class="dataset-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <a href="/datasets/{{ ds.slug }}" style="font-size:16px;font-weight:700;color:#FFFFFF;text-decoration:none;">{{ ds.name }}</a>
+      {% if ds.status == "downloaded" %}
+      <span class="ts-pill ts-pill--ok">已入库 SVIP</span>
+      {% elif ds.status == "failed" %}
+      <span class="ts-pill ts-pill--err">失败(3次)</span>
+      {% elif ds.status == "running" %}
+      <span class="ts-pill">采集中</span>
+      {% else %}
+      <span class="ts-pill">待下载</span>
+      {% endif %}
+    </div>
+
+    <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+      <span class="ts-pill">{{ ds.domain or "待补全" }}</span>
+      <span class="ts-pill">{% if ds.acquisition_type == "code_build" %}代码构建{% elif ds.acquisition_type == "direct_download" %}直接下载{% else %}待确认{% endif %}</span>
+      {% for al in ds.aliases[:2] %}
+      <span class="ts-pill text-muted">{{ al }}</span>
+      {% endfor %}
+    </div>
+
+    <p class="line-clamp-2 text-secondary" style="margin:0;font-size:13px;">
+      {% if ds.summary %}{{ ds.summary }}{% else %}<span class="text-muted">数据集简介待补全，等待独立 AI 联网检索或人工编辑。</span>{% endif %}
+    </p>
+
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:4px;border-top:1px solid #343A46;">
+      <div class="text-muted" style="font-size:12px;display:flex;gap:12px;">
+        <span>{% if ds.file_size > 0 %}{{ "%.2f"|format(ds.file_size / 1048576) }} MB{% else %}—{% endif %}</span>
+        <span>引用 {{ ds.source_papers|length }} 篇</span>
+      </div>
+      <div style="display:flex;gap:6px;">
+        {% if ds.status == "downloaded" %}
+        <a href="/api/datasets/{{ ds.dataset_id }}/download" class="btn-solid btn-solid--primary btn-solid--xs">SVIP 下载</a>
+        {% endif %}
+        <a href="/datasets/{{ ds.slug }}" class="btn-solid btn-solid--secondary btn-solid--xs">详情页 ›</a>
+      </div>
+    </div>
+  </article>
+  {% endfor %}
+</div>
+
+<div style="display:flex;align-items:center;justify-content:space-between;margin-top:20px;">
+  <span class="text-muted" style="font-size:12.5px;">共 {{ total }} 份时序数据集 · 第 {{ page }} / {{ total_pages }} 页</span>
+  <div style="display:flex;gap:6px;">
+    {% if page > 1 %}
+    <button type="button" class="btn-solid btn-solid--secondary btn-solid--xs"
+      hx-get="/partials/datasets-table?q={{ q|urlencode }}&domain={{ (domain or '')|urlencode }}&status={{ (status or '')|urlencode }}&branch={{ (branch or '')|urlencode }}&sort={{ sort }}&page={{ page - 1 }}&page_size={{ page_size }}"
+      hx-target="#datasets-grid-container" hx-swap="innerHTML">上一页</button>
+    {% endif %}
+    {% if page < total_pages %}
+    <button type="button" class="btn-solid btn-solid--secondary btn-solid--xs"
+      hx-get="/partials/datasets-table?q={{ q|urlencode }}&domain={{ (domain or '')|urlencode }}&status={{ (status or '')|urlencode }}&branch={{ (branch or '')|urlencode }}&sort={{ sort }}&page={{ page + 1 }}&page_size={{ page_size }}"
+      hx-target="#datasets-grid-container" hx-swap="innerHTML">下一页</button>
+    {% endif %}
+  </div>
+</div>
+{% else %}
+<div class="ts-card" style="text-align:center;padding:48px 24px;">
+  <p style="font-size:15px;font-weight:600;margin:0 0 8px;">未找到匹配的时序数据集</p>
+  <p class="text-muted" style="font-size:13px;margin:0 0 18px;">
+    {% if q or domain or status or branch or page > 1 %}
+    当前筛选条件无匹配条目或页码超出范围，请尝试清空筛选或前往人工入库新增。
+    {% else %}
+    当前镜像站暂无数据集记录，可前往人工入库提交 PDF 或链接。
+    {% endif %}
+  </p>
+  <div style="display:inline-flex;flex-wrap:wrap;justify-content:center;gap:12px;">
+    <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm"
+      onclick="window.dispatchEvent(new CustomEvent('ts-clear-filters'))"
+      hx-get="/partials/datasets-table"
+      hx-target="#datasets-grid-container" hx-swap="innerHTML">清空筛选</button>
+    <button type="button" class="btn-solid btn-solid--positive btn-solid--sm"
+      onclick="tsPostJson('/api/papers/fetch', {source_keys:['openalex_iclr','openalex_icml','openalex_neurips']}, d => '已启动后台论文拉取与 AI 挖掘，请前往「流水线」查看实时进度！')">立即拉取新论文</button>
+    <a href="/intake" class="btn-solid btn-solid--primary btn-solid--sm">前往人工入库</a>
+  </div>
+</div>
+{% endif %}

@@ -1,0 +1,183 @@
+{% extends "base.html" %}
+{% block title %}{{ ds.name }} · TS-MIRROR 数据集详情{% endblock %}
+
+{% block content %}
+<div x-data="{ compact: false, activeTab: 'intro', copied: false }">
+  <div class="detail-sticky-compact" x-show="compact" x-cloak style="display:flex;align-items:center;">
+    <div class="ts-container" style="width:100%;display:flex;align-items:center;justify-content:space-between;">
+      <div style="display:flex;align-items:center;gap:12px;">
+        <span style="font-size:15px;font-weight:700;">{{ ds.name }}</span>
+        <span class="ts-pill">{{ ds.domain or "待补全" }}</span>
+      </div>
+      <div style="display:flex;gap:12px;">
+        {% if ds.status == "downloaded" %}
+        <a href="/api/datasets/{{ ds.dataset_id }}/download" class="btn-solid btn-solid--primary btn-solid--sm">SVIP 高速下载</a>
+        {% endif %}
+        <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm" onclick="document.getElementById('edit-dataset-modal').showModal()">编辑</button>
+        <button type="button" class="btn-solid btn-solid--danger btn-solid--sm" onclick="document.getElementById('delete-dataset-modal').showModal()">删除</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ts-container" style="padding-top:20px;">
+    <section class="ts-card ts-card--lg" style="min-height:152px;display:flex;flex-direction:column;justify-content:space-between;gap:14px;">
+      <div style="display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:16px;">
+        <div>
+          <div style="display:flex;align-items:center;gap:12px;">
+            <h1 style="margin:0;font-size:24px;font-weight:700;">{{ ds.name }}</h1>
+            {% if ds.status == "downloaded" %}
+            <span class="ts-pill ts-pill--ok">已入库 SVIP</span>
+            {% elif ds.status == "failed" %}
+            <span class="ts-pill ts-pill--err">失败(3次)</span>
+            {% else %}
+            <span class="ts-pill">{{ ds.status }}</span>
+            {% endif %}
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;">
+            <span class="ts-pill">{{ ds.domain or "待补全" }}</span>
+            <span class="ts-pill">slug: {{ ds.slug }}</span>
+            <span class="ts-pill">{% if ds.acquisition_type == "code_build" %}代码构建{% elif ds.acquisition_type == "direct_download" %}直接下载{% else %}人工/未知{% endif %}</span>
+            <span class="ts-pill text-muted">{{ ds.access_method }}</span>
+          </div>
+        </div>
+
+        <div style="display:flex;flex-wrap:wrap;gap:12px;">
+          {% if ds.status == "downloaded" %}
+          <a href="/api/datasets/{{ ds.dataset_id }}/download" class="btn-solid btn-solid--primary">SVIP 高速下载</a>
+          {% endif %}
+          <button type="button" class="btn-solid btn-solid--secondary" onclick="document.getElementById('edit-dataset-modal').showModal()">编辑</button>
+          <button type="button" class="btn-solid btn-solid--positive"
+            onclick="tsPostJson('/api/datasets/{{ ds.dataset_id }}/redownload', {}, d => '已重置为待下载并加入队列（批次 ' + (d.batch_id || '待触发') + '）')">重下</button>
+          <button type="button" class="btn-solid btn-solid--danger" onclick="document.getElementById('delete-dataset-modal').showModal()">删除</button>
+        </div>
+      </div>
+      <div class="text-muted" style="font-size:12.5px;display:flex;flex-wrap:wrap;gap:18px;">
+        <span>文件体积：{% if ds.file_size > 0 %}{{ "%.2f"|format(ds.file_size / 1048576) }} MB ({{ ds.file_size }} B){% else %}待下载{% endif %}</span>
+        <span>入库时间：{{ ds.downloaded_at }}</span>
+        <span>更新时间：{{ ds.updated_at }}</span>
+      </div>
+    </section>
+  </div>
+
+  <nav class="detail-sticky-tabs" aria-label="详情子标签" style="margin-top:16px;">
+    <div class="ts-container" style="height:100%;display:flex;align-items:center;gap:32px;">
+      <button type="button" class="ts-nav-link" :class="activeTab === 'intro' ? 'ts-nav-link--active' : ''"
+        @click="activeTab = 'intro'"
+        hx-get="/partials/datasets/{{ ds.slug }}/tab/intro" hx-target="#detail-tab-panel" hx-swap="innerHTML">数据集介绍</button>
+      <button type="button" class="ts-nav-link" :class="activeTab === 'files' ? 'ts-nav-link--active' : ''"
+        @click="activeTab = 'files'"
+        hx-get="/partials/datasets/{{ ds.slug }}/tab/files" hx-target="#detail-tab-panel" hx-swap="innerHTML">数据集文件</button>
+      <button type="button" class="ts-nav-link" :class="activeTab === 'logs' ? 'ts-nav-link--active' : ''"
+        @click="activeTab = 'logs'"
+        hx-get="/partials/datasets/{{ ds.slug }}/tab/logs" hx-target="#detail-tab-panel" hx-swap="innerHTML">获取与构建记录</button>
+      <button type="button" class="ts-nav-link" :class="activeTab === 'lab_code' ? 'ts-nav-link--active' : ''"
+        @click="activeTab = 'lab_code'"
+        hx-get="/partials/datasets/{{ ds.slug }}/tab/lab_code" hx-target="#detail-tab-panel" hx-swap="innerHTML">实验室拉取代码</button>
+    </div>
+  </nav>
+
+  <div class="ts-container detail-grid" style="padding-bottom:40px;">
+    <section id="detail-tab-panel" class="ts-card ts-card--prose">
+      {% include "partials/detail_tabs/intro.html" %}
+    </section>
+
+    <aside class="detail-sidebar" aria-label="数据集元信息侧栏">
+      <div class="ts-card">
+        <h2 style="font-size:14px;font-weight:700;margin:0 0 12px;">百度网盘 SVIP 存储</h2>
+        <div style="font-size:12.5px;display:flex;flex-direction:column;gap:8px;">
+          <div>
+            <div class="text-muted">网盘路径</div>
+            <code style="word-break:break-all;color:#4ADE80;">{{ ds.mirror_path or "尚未上传" }}</code>
+          </div>
+          <div>
+            <div class="text-muted">SHA256 校验码</div>
+            <code style="word-break:break-all;font-size:11.5px;">{{ ds.sha256 or "待校验" }}</code>
+          </div>
+          <div>
+            <div class="text-muted">实验室拉取接口</div>
+            <code style="word-break:break-all;">http://127.0.0.1:8100/api/datasets/{{ ds.slug }}/pull</code>
+          </div>
+        </div>
+      </div>
+
+      <div class="ts-card">
+        <h2 style="font-size:14px;font-weight:700;margin:0 0 12px;">归一化去重别名</h2>
+        {% if ds.aliases %}
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          {% for al in ds.aliases %}
+          <span class="ts-pill">{{ al }}</span>
+          {% endfor %}
+        </div>
+        {% else %}
+        <p class="text-muted" style="margin:0;font-size:12.5px;">暂无额外别名记录</p>
+        {% endif %}
+      </div>
+
+      <div class="ts-card">
+        <h2 style="font-size:14px;font-weight:700;margin:0 0 12px;">相关引用论文（{{ ds.source_papers|length }}）</h2>
+        {% if ds.source_papers %}
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          {% for paper in ds.source_papers %}
+          <div style="background:#1B1E24;border:1px solid #343A46;border-radius:8px;padding:10px 12px;">
+            <div style="font-size:13px;font-weight:600;color:#FFFFFF;">{{ paper.title }}</div>
+            <div class="text-muted" style="font-size:12px;margin-top:4px;">{{ paper.venue }} · {{ paper.year }}</div>
+          </div>
+          {% endfor %}
+        </div>
+        {% else %}
+        <p class="text-muted" style="margin:0;font-size:12.5px;">暂无关联论文溯源记录</p>
+        {% endif %}
+      </div>
+    </aside>
+  </div>
+
+  <!-- 编辑数据集弹窗 -->
+  <dialog id="edit-dataset-modal" class="modal">
+    <div class="modal-box ts-card" style="max-width:560px;background:#252930;border:1px solid #454D5C;">
+      <h3 style="margin:0 0 14px;font-size:16px;font-weight:700;">编辑数据集信息 · {{ ds.name }}</h3>
+      <form id="edit-dataset-form" style="display:flex;flex-direction:column;gap:12px;"
+        onsubmit="event.preventDefault(); fetch('/api/datasets/{{ ds.dataset_id }}', {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({name: this.name.value, domain: this.domain.value, summary: this.summary.value})}).then(r => { if (r.ok) location.reload(); else r.json().then(e => alert(e.detail || '更新失败')); });">
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <span>数据集名称</span>
+          <input name="name" value="{{ ds.name }}" class="ts-input" required />
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <span>所属领域</span>
+          <select name="domain" class="ts-select">
+            <option value="待补全" {% if ds.domain == "待补全" %}selected{% endif %}>待补全</option>
+            {% for d in domains %}
+            <option value="{{ d }}" {% if ds.domain == d %}selected{% endif %}>{{ d }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <span>数据集简介（支持 Markdown）</span>
+          <textarea name="summary" rows="4" class="ts-textarea">{{ ds.summary }}</textarea>
+        </label>
+        <div style="display:flex;justify-content:flex-end;gap:12px;margin-top:8px;">
+          <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm" onclick="document.getElementById('edit-dataset-modal').close()">取消</button>
+          <button type="submit" class="btn-solid btn-solid--primary btn-solid--sm">保存并同步网盘</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- 高危删除二次确认弹窗 -->
+  <dialog id="delete-dataset-modal" class="modal">
+    <div class="modal-box ts-card" style="max-width:480px;background:#252930;border:1px solid #8B3D47;">
+      <h3 class="text-err" style="margin:0 0 10px;font-size:16px;font-weight:700;">确认高危删除数据集</h3>
+      <p class="text-secondary" style="font-size:13px;margin:0 0 12px;">
+        将按防撕裂顺序删除本地记录、覆盖更新百度网盘权威清单，并删除网盘实体路径：
+      </p>
+      <p style="font-size:12.5px;background:#181B20;padding:10px;border-radius:8px;border:1px solid #343A46;word-break:break-all;">
+        {{ ds.name }} · {{ ds.mirror_path or "仅本地记录" }}
+      </p>
+      <div style="display:flex;justify-content:flex-end;gap:12px;margin-top:16px;">
+        <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm" onclick="document.getElementById('delete-dataset-modal').close()">取消</button>
+        <button type="button" class="btn-solid btn-solid--danger btn-solid--sm"
+          onclick="fetch('/api/datasets/{{ ds.dataset_id }}', {method:'DELETE'}).then(r => { if (r.ok) location.href='/#explorer'; else r.json().then(e => alert(e.detail || '删除失败')); });">确认彻底删除</button>
+      </div>
+    </div>
+  </dialog>
+</div>
+{% endblock %}

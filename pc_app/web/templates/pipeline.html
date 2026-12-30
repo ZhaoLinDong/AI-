@@ -1,0 +1,198 @@
+{% extends "base.html" %}
+{% block title %}流水线执行监控与三文档预览 · TS-MIRROR{% endblock %}
+
+{% block extra_head %}
+<script src="/static/vendor/dagre.min.js" defer></script>
+<script src="/static/vendor/ansi_up.min.js" defer></script>
+{% endblock %}
+
+{% block content %}
+<div class="ts-container" style="padding-top:20px;padding-bottom:40px;">
+  {% if not staging.is_empty %}
+  <div class="ts-card" style="background:#3B2127;border-color:#8B3D47;margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;gap:12px;">
+    <div>
+      <strong class="text-err">空目录闸门已锁定 · 暂存目录非空</strong>
+      <span class="text-secondary" style="font-size:13px;margin-left:10px;">
+        目录 {{ staging.staging_dir }} 尚有 {{ staging.remaining_entries|length }} 个残留项（{{ staging.remaining_entries|join(", ") }}），禁止启动新批次，请先执行清空校验。
+      </span>
+    </div>
+    <button type="button" class="btn-solid btn-solid--positive btn-solid--sm"
+      onclick="tsPostJson('/api/staging/cleanup', {}, d => d.is_empty ? '暂存目录已清空检空通过（0 B）！' : '目录仍有残留，请重试').then(d => { if (d) setTimeout(() => location.reload(), 500); })">强制清空暂存目录并检空</button>
+  </div>
+  {% endif %}
+
+  <div class="pipeline-grid">
+    <!-- 左栏 260px：Jobs 与调度动作 -->
+    <aside class="ts-card" style="display:flex;flex-direction:column;gap:16px;min-height:760px;">
+      <div>
+        <h2 style="margin:0 0 10px;font-size:14px;font-weight:700;">
+          {% if latest_batch %}批次 {{ latest_batch.batch_id }}{% else %}暂无运行批次{% endif %}
+        </h2>
+        {% if latest_items %}
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          {% for it in latest_items %}
+          <button type="button"
+            class="setting-row {% if not it.checkpoint_ok %}text-err{% else %}text-ok{% endif %}"
+            style="width:100%;background:#1B1E24;border:1px solid #343A46;cursor:pointer;font-size:12.5px;"
+            hx-get="/partials/pipeline/job-log/{{ it.item_id }}"
+            hx-target="#pipeline-bottom-panel" hx-swap="innerHTML">
+            <span>{{ it.dataset_name }}</span>
+            <span>{% if it.checkpoint_ok %}✓{% else %}✗({{ it.retry_count }}){% endif %}</span>
+          </button>
+          {% endfor %}
+        </div>
+        {% else %}
+        <p class="text-muted" style="margin:0;font-size:12.5px;">暂无运行批次与检查点记录，待凑满 5 份或手动触发启动。</p>
+        {% endif %}
+      </div>
+
+      <div style="border-top:1px solid #343A46;padding-top:14px;">
+        <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:8px;">
+          <span class="text-secondary">下一批队列进度</span>
+          <span class="text-ok">{{ pending_count }} / 5</span>
+        </div>
+        <div style="height:8px;background:#181B20;border-radius:4px;overflow:hidden;">
+          <div style="height:100%;width:{{ [pending_count * 20, 100]|min }}%;background:#3B7682;"></div>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:9px;margin-top:auto;">
+        <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm"
+          onclick="tsPostJson('/api/papers/fetch', {source_keys:['openalex_iclr','openalex_icml','openalex_neurips']}, d => '已启动论文拉取与 AI 数据集挖掘（' + d.sources_count + ' 个学术源），下方实时日志将每 3 秒自动更新！').then(d => { if (d) window.dispatchEvent(new CustomEvent('ts-show-live-logs')); })">立即拉取新论文</button>
+        <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm"
+          onclick="tsPostJson('/api/enrich/trigger', {}, d => '已触发独立 AI 联网补全（状态：' + (d.status || 'accepted') + '）')">触发 AI 联网补全</button>
+        <button type="button" class="btn-solid btn-solid--positive btn-solid--sm"
+          onclick="tsPostJson('/api/staging/cleanup', {}, d => d.is_empty ? '暂存目录已清空检空通过（0 B），已放行下一批次！' : '尚有残留文件，请重试').then(d => { if (d) setTimeout(() => location.reload(), 600); })">清空暂存并检空</button>
+        <button type="button" class="btn-solid btn-solid--primary btn-solid--sm"
+          onclick="tsPostJson('/api/sync/publish', {}, d => '三份权威文档已推送至百度网盘 SVIP（' + (d.uploaded_files ? d.uploaded_files.length : 0) + ' 个文件）')">重渲染三文档推网盘</button>
+      </div>
+    </aside>
+
+    <!-- 右栏三段：Run Summary + DAG 点阵画布 + 折叠日志与三文档面板 -->
+    <div style="display:flex;flex-direction:column;gap:16px;">
+      <section class="ts-card" style="min-height:72px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
+        <div style="display:flex;flex-wrap:wrap;gap:16px;font-size:13px;">
+          <span>状态：<strong>{{ latest_batch.status if latest_batch else "空闲等待" }}</strong></span>
+          <span class="{% if staging.is_empty %}text-ok{% else %}text-err{% endif %}">
+            暂存闸门：{% if staging.is_empty %}0 B 放行{% else %}残留 {{ staging.remaining_entries|length }} 项锁定{% endif %}
+          </span>
+          <span class="text-muted">待下载：{{ pending_count }} / 5</span>
+        </div>
+        <div style="display:flex;gap:12px;">
+          <button type="button" class="btn-solid btn-solid--primary btn-solid--sm"
+            {% if not staging.is_empty %}disabled title="请先清空暂存目录"{% endif %}
+            onclick="tsPostJson('/api/batches/trigger', {dataset_ids: null}, d => '已受理批次 ' + d.batch_id + '（共 ' + d.dataset_ids.length + ' 份），可在下方查看执行日志！').then(d => { if (d) window.dispatchEvent(new CustomEvent('ts-show-live-logs')); })">触发新批次</button>
+          <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm"
+            onclick="tsPostJson('/api/sync/publish', {}, d => '已同步三文档至百度网盘 SVIP（' + (d.uploaded_files ? d.uploaded_files.length : 0) + ' 个文件）')">同步三文档</button>
+        </div>
+      </section>
+
+      <!-- 点阵 DAG 拓扑画布（LangGraph graph_json -> Dagre.js） -->
+      <section class="dag-canvas" aria-label="LangGraph 流水线 DAG 画布">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <span style="font-size:13px;font-weight:700;">LangGraph 批次状态图拓扑（Dagre.js 自动布局）</span>
+          <span class="text-muted" style="font-size:12px;">{{ dag_data.nodes|length }} 节点 · {{ dag_data.edges|length }} 边</span>
+        </div>
+        <svg id="dag-svg" width="100%" height="260" role="img" aria-label="流水线节点拓扑图"></svg>
+        <script id="dag-graph-json" type="application/json">{{ graph_json_str|safe }}</script>
+      </section>
+
+      <!-- 底部双用面板：实时采集日志 / 折叠检查点日志 & 三文档只读预览 -->
+      <section
+        id="docs-panel"
+        class="ts-card"
+        style="min-height:336px;display:flex;flex-direction:column;gap:12px;"
+        x-data="{ activeTab: '{{ 'job_log' if initial_log_ctx else 'live_logs' }}' }"
+        @ts-show-live-logs.window="activeTab = 'live_logs'; if (window.htmx) window.htmx.ajax('GET', '/partials/pipeline/live-logs', { target: '#pipeline-bottom-panel', swap: 'innerHTML' });"
+      >
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid #343A46;padding-bottom:10px;">
+          <div style="display:flex;gap:10px;flex-wrap:wrap;">
+            <button type="button" class="filter-chip" :class="activeTab === 'live_logs' ? 'filter-chip--active' : ''"
+              @click="activeTab = 'live_logs'"
+              hx-get="/partials/pipeline/live-logs"
+              hx-target="#pipeline-bottom-panel" hx-swap="innerHTML">实时采集日志</button>
+            {% if latest_items %}
+            <button type="button" class="filter-chip" :class="activeTab === 'job_log' ? 'filter-chip--active' : ''"
+              @click="activeTab = 'job_log'"
+              hx-get="/partials/pipeline/job-log/{{ latest_items[0].item_id }}"
+              hx-target="#pipeline-bottom-panel" hx-swap="innerHTML">检查点折叠日志</button>
+            {% endif %}
+            <button type="button" class="filter-chip" :class="activeTab === 'manifest' ? 'filter-chip--active' : ''"
+              @click="activeTab = 'manifest'"
+              hx-get="/partials/doc-preview/manifest" hx-target="#pipeline-bottom-panel" hx-swap="innerHTML">《数据集清单.md》</button>
+            <button type="button" class="filter-chip" :class="activeTab === 'downloads' ? 'filter-chip--active' : ''"
+              @click="activeTab = 'downloads'"
+              hx-get="/partials/doc-preview/downloads" hx-target="#pipeline-bottom-panel" hx-swap="innerHTML">《数据下载文档.md》</button>
+            <button type="button" class="filter-chip" :class="activeTab === 'failures' ? 'filter-chip--active' : ''"
+              @click="activeTab = 'failures'"
+              hx-get="/partials/doc-preview/failures" hx-target="#pipeline-bottom-panel" hx-swap="innerHTML">《失败记录.md》</button>
+          </div>
+          <div hx-ext="sse" sse-connect="/api/pipeline/stream" sse-swap="log" class="text-muted" style="font-size:12px;">
+            SSE 实时流通道就绪
+          </div>
+        </div>
+
+        <div id="pipeline-bottom-panel">
+          {% if initial_log_ctx %}
+            {% set item = initial_log_ctx.item %}
+            {% set dataset_name = initial_log_ctx.dataset_name %}
+            {% set failure_logs = initial_log_ctx.failure_logs %}
+            {% include "partials/job_log.html" %}
+          {% else %}
+            {% include "partials/live_logs.html" %}
+          {% endif %}
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+  document.addEventListener("DOMContentLoaded", function () {
+    const jsonEl = document.getElementById("dag-graph-json");
+    const svg = document.getElementById("dag-svg");
+    if (!jsonEl || !svg || !window.dagre) return;
+    const data = JSON.parse(jsonEl.textContent || '{"nodes":[],"edges":[]}');
+    const g = new window.dagre.graphlib.Graph();
+    g.setGraph({ rankdir: "LR", nodesep: 28, ranksep: 56 });
+    g.setDefaultEdgeLabel(() => ({}));
+    data.nodes.forEach(n => g.setNode(n.id, { label: n.label, width: 156, height: 38 }));
+    data.edges.forEach(e => g.setEdge(e.source, e.target));
+    window.dagre.layout(g);
+    const ns = "http://www.w3.org/2000/svg";
+    g.edges().forEach(e => {
+      const pts = g.edge(e).points || [];
+      if (pts.length < 2) return;
+      const d = pts.map((p, i) => (i === 0 ? "M" : "L") + p.x + " " + p.y).join(" ");
+      const path = document.createElementNS(ns, "path");
+      path.setAttribute("d", d);
+      path.setAttribute("fill", "none");
+      path.setAttribute("stroke", "#4D96A6");
+      path.setAttribute("stroke-width", "1.6");
+      svg.appendChild(path);
+    });
+    g.nodes().forEach(id => {
+      const node = g.node(id);
+      const rect = document.createElementNS(ns, "rect");
+      rect.setAttribute("x", node.x - node.width / 2);
+      rect.setAttribute("y", node.y - node.height / 2);
+      rect.setAttribute("width", node.width);
+      rect.setAttribute("height", node.height);
+      rect.setAttribute("rx", "8");
+      rect.setAttribute("fill", "#252930");
+      rect.setAttribute("stroke", "#5B9CA9");
+      svg.appendChild(rect);
+      const text = document.createElementNS(ns, "text");
+      text.setAttribute("x", node.x);
+      text.setAttribute("y", node.y + 4);
+      text.setAttribute("text-anchor", "middle");
+      text.setAttribute("fill", "#FFFFFF");
+      text.setAttribute("font-size", "11");
+      text.textContent = node.label;
+      svg.appendChild(text);
+    });
+  });
+</script>
+{% endblock %}

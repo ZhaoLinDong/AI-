@@ -1,0 +1,217 @@
+{% extends "base.html" %}
+{% block title %}TS-MIRROR · 时序预测数据集镜像站{% endblock %}
+
+{% block topbar %}{% endblock %}
+
+{% block content %}
+<section id="hero" class="hero-stage">
+  <nav class="hero-rail" aria-label="快捷入口">
+    <a href="#explorer" class="hero-rail-link"><i data-lucide="database"></i><span>数据集</span></a>
+    <a href="/intake#pdf-channel" class="hero-rail-link"><i data-lucide="file-text"></i><span>传 PDF</span></a>
+    <a href="/intake#url-channel" class="hero-rail-link"><i data-lucide="link-2"></i><span>按链接</span></a>
+    <a href="/pipeline" class="hero-rail-link"><i data-lucide="git-branch"></i><span>流水线</span></a>
+    <a href="/pipeline#docs-panel" class="hero-rail-link"><i data-lucide="book-open"></i><span>三文档</span></a>
+    <a href="/settings" class="hero-rail-link"><i data-lucide="settings"></i><span>设置与接口</span></a>
+  </nav>
+
+  <div class="hero-brand">
+    <svg width="144" height="102" viewBox="0 0 144 102" fill="none" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" aria-label="TS-MIRROR 翻开的书籍图标">
+      <path d="M14 20 C34 14, 56 16, 72 28 L72 90 C56 78, 34 76, 14 82 Z"/>
+      <path d="M130 20 C110 14, 88 16, 72 28 L72 90 C88 78, 110 76, 130 82 Z"/>
+      <path d="M26 36 C40 33, 52 35, 62 41"/>
+      <path d="M26 52 C40 49, 52 51, 62 57"/>
+      <path d="M118 36 C104 33, 92 35, 82 41"/>
+      <path d="M118 52 C104 49, 92 51, 82 57"/>
+    </svg>
+    <h1 class="hero-title">TS-MIRROR</h1>
+  </div>
+
+  <div class="hero-cta-wrap">
+    <a href="#explorer" class="hero-scroll-arrow" aria-label="向下滚动进入数据集检索">
+      <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M6 9l6 6 6-6"/>
+      </svg>
+    </a>
+  </div>
+</section>
+
+<section id="explorer" class="explorer-sheet">
+  <header class="ts-topbar">
+    <div class="ts-topbar-inner">
+      <div style="display:flex;align-items:center;gap:28px;">
+        <a href="#hero" style="display:inline-flex;align-items:center;gap:10px;text-decoration:none;color:#FFFFFF;font-weight:700;letter-spacing:2px;">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 5.5A2.5 2.5 0 0 1 4.5 3H11v17H4.5A2.5 2.5 0 0 0 2 22.5V5.5Z"/>
+            <path d="M22 5.5A2.5 2.5 0 0 0 19.5 3H13v17h6.5a2.5 2.5 0 0 1 2.5 2.5V5.5Z"/>
+          </svg>
+          <span>TS-MIRROR</span>
+        </a>
+        <nav class="ts-nav-links" aria-label="主导航">
+          <a href="/#explorer" class="ts-nav-link ts-nav-link--active">数据集</a>
+          <a href="/intake" class="ts-nav-link">人工入库</a>
+          <a href="/pipeline" class="ts-nav-link">流水线</a>
+          <a href="/settings" class="ts-nav-link">系统设置</a>
+        </nav>
+      </div>
+      <div id="topbar-telemetry-slot" hx-get="/partials/status-badges" hx-trigger="every 30s" hx-swap="innerHTML">
+        {% include "partials/telemetry_strip.html" %}
+      </div>
+    </div>
+  </header>
+
+  <div
+    class="ts-container explorer-grid"
+    data-init-q="{{ q }}"
+    data-init-domain="{{ domain or '' }}"
+    data-init-status="{{ status or '' }}"
+    data-init-branch="{{ branch or '' }}"
+    x-data="{
+      q: $el.dataset.initQ || '',
+      domain: $el.dataset.initDomain || '',
+      status: $el.dataset.initStatus || '',
+      branch: $el.dataset.initBranch || '',
+      refresh() {
+        const params = new URLSearchParams();
+        if (this.q.trim()) params.set('q', this.q.trim());
+        if (this.domain) params.set('domain', this.domain);
+        if (this.status) params.set('status', this.status);
+        if (this.branch) params.set('branch', this.branch);
+        const url = '/partials/datasets-table' + (params.toString() ? '?' + params.toString() : '');
+        if (window.htmx) {
+          window.htmx.ajax('GET', url, { target: '#datasets-grid-container', swap: 'innerHTML' });
+        }
+      },
+      setDomain(val) {
+        this.domain = val;
+        this.refresh();
+      },
+      toggleStatus(val) {
+        this.status = (this.status === val) ? '' : val;
+        this.refresh();
+      },
+      toggleBranch(val) {
+        this.branch = (this.branch === val) ? '' : val;
+        this.refresh();
+      },
+      clearAll() {
+        this.q = '';
+        this.domain = '';
+        this.status = '';
+        this.branch = '';
+        this.refresh();
+      }
+    }"
+    @ts-clear-filters.window="clearAll()"
+  >
+    <aside aria-label="时序领域筛选栏" style="display:flex;flex-direction:column;gap:18px;">
+      <div class="ts-card">
+        <h2 style="font-size:13.5px;font-weight:700;margin:0 0 12px;">应用领域（AI 补全）</h2>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          <button type="button" class="filter-chip" :class="domain === '' ? 'filter-chip--active' : ''"
+            @click="setDomain('')">全部领域</button>
+          {% for d in domains %}
+          <button type="button" class="filter-chip" :class="domain === '{{ d }}' ? 'filter-chip--active' : ''"
+            @click="setDomain('{{ d }}')">{{ d }}</button>
+          {% endfor %}
+        </div>
+      </div>
+
+      <div class="ts-card">
+        <h2 style="font-size:13.5px;font-weight:700;margin:0 0 12px;">镜像与入库状态</h2>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          <button type="button" class="filter-chip" :class="status === 'downloaded' ? 'filter-chip--active' : ''"
+            @click="toggleStatus('downloaded')">已入库 SVIP</button>
+          <button type="button" class="filter-chip" :class="status === 'pending' ? 'filter-chip--active' : ''"
+            @click="toggleStatus('pending')">待下载</button>
+          <button type="button" class="filter-chip" :class="status === 'failed' ? 'filter-chip--active' : ''"
+            @click="toggleStatus('failed')">失败(3次)</button>
+        </div>
+      </div>
+
+      <div class="ts-card">
+        <h2 style="font-size:13.5px;font-weight:700;margin:0 0 12px;">获取分支</h2>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          <button type="button" class="filter-chip" :class="branch === 'direct_download' ? 'filter-chip--active' : ''"
+            @click="toggleBranch('direct_download')">直接下载</button>
+          <button type="button" class="filter-chip" :class="branch === 'code_build' ? 'filter-chip--active' : ''"
+            @click="toggleBranch('code_build')">代码构建</button>
+        </div>
+      </div>
+    </aside>
+
+    <div>
+      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px;">
+        <input
+          type="search"
+          name="q"
+          x-model="q"
+          @input.debounce.300ms="refresh()"
+          placeholder="搜索数据集名称、归一化别名（如 ETT-h1）、领域或简介..."
+          class="ts-input"
+          style="width:420px;max-width:100%;"
+        />
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;">
+          <button type="button" class="btn-solid btn-solid--positive btn-solid--sm"
+            onclick="tsPostJson('/api/papers/fetch', {source_keys:['openalex_iclr','openalex_icml','openalex_neurips']}, d => '已启动论文拉取与 AI 数据集挖掘（' + d.sources_count + ' 个学术源），可前往「流水线」查看实时进度！')">拉取新论文</button>
+          <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm"
+            onclick="tsPostJson('/api/datasets/dedup-check', {dry_run:true}, d => '全库去重检验完成：状态 ' + d.status + '（共 ' + d.total_datasets + ' 份）')">一键去重检验</button>
+          <button type="button" class="btn-solid btn-solid--primary btn-solid--sm"
+            onclick="tsPostJson('/api/sync/publish', {}, d => '已同步至百度网盘 SVIP（' + (d.uploaded_files ? d.uploaded_files.length : 0) + ' 个文件）')">同步网盘清单</button>
+          <a href="/intake" class="btn-solid btn-solid--secondary btn-solid--sm">导入 .bib</a>
+        </div>
+      </div>
+
+      <div id="datasets-grid-container">
+        {% include "partials/dataset_cards.html" %}
+      </div>
+
+      <footer class="ts-card" style="margin-top:20px;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;font-size:12.5px;">
+        <span class="{% if health.staging_empty %}text-ok{% else %}text-err{% endif %}">
+          {% if health.staging_empty %}● 专用暂存目录为空 · 允许下一批次{% else %}● 暂存目录非空 · 批次已锁定{% endif %}
+        </span>
+        <span class="text-muted">待下载队列：{{ health.pending_count }} / 5</span>
+      </footer>
+    </div>
+  </div>
+</section>
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+  (function () {
+    if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const brand = document.querySelector("#hero .hero-brand");
+    const rail = document.querySelector("#hero .hero-rail");
+    const cta = document.querySelector("#hero .hero-cta-wrap");
+    if (!brand) return;
+
+    let ticking = false;
+    function updateParallax() {
+      ticking = false;
+      const vh = window.innerHeight || 1;
+      const y = Math.max(0, Math.min(window.scrollY, vh));
+      const p = y / vh;
+      const offset = -(y * 0.32);
+      const opacity = Math.max(0.08, 1 - p * 0.85);
+      brand.style.transform = "translate3d(0, " + offset.toFixed(1) + "px, 0) scale(" + (1 - p * 0.04).toFixed(4) + ")";
+      brand.style.opacity = opacity.toFixed(3);
+      if (rail) {
+        rail.style.transform = "translate3d(0, calc(-50% + " + (offset * 0.75).toFixed(1) + "px), 0)";
+        rail.style.opacity = Math.max(0, 1 - p * 1.15).toFixed(3);
+      }
+      if (cta) {
+        cta.style.transform = "translate3d(-50%, " + (offset * 0.6).toFixed(1) + "px, 0)";
+        cta.style.opacity = Math.max(0, 1 - p * 2.2).toFixed(3);
+      }
+    }
+
+    window.addEventListener("scroll", function () {
+      if (!ticking) {
+        ticking = true;
+        window.requestAnimationFrame(updateParallax);
+      }
+    }, { passive: true });
+    updateParallax();
+  })();
+</script>
+{% endblock %}

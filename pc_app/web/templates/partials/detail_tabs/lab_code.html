@@ -1,0 +1,20 @@
+<div class="prose-ts">
+  <h2 style="margin-top:0;">实验室端免翻墙 SVIP 拉取代码（127.0.0.1:8100）</h2>
+  <p class="text-secondary">无需翻墙且无需作者本机在线，直接通过实验室服务器本地只读接口高速落盘并自动校验 SHA256：</p>
+
+  <h3>Python (httpx)</h3>
+  <pre><code class="language-python">import httpx
+
+resp = httpx.post(
+    "http://127.0.0.1:8100/api/datasets/{{ ds.slug }}/pull",
+    json={"target_dir": "/data/lab_ts_datasets/{{ ds.slug }}", "verify_sha256": True},
+    timeout=600,
+)
+resp.raise_for_status()
+print("已落盘：", resp.json()["saved_path"])</code></pre>
+
+  <h3>cURL</h3>
+  <pre><code class="language-bash">curl -X POST http://127.0.0.1:8100/api/datasets/{{ ds.slug }}/pull \
+  -H "Content-Type: application/json" \
+  -d '{"target_dir": "/data/lab_ts_datasets/{{ ds.slug }}", "verify_sha256": true}'</code></pre>
+</div>

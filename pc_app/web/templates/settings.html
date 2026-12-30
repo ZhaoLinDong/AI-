@@ -1,0 +1,147 @@
+{% extends "base.html" %}
+{% block title %}系统设置与实验室接口大全 · TS-MIRROR{% endblock %}
+
+{% block content %}
+<div class="ts-container" style="padding-top:20px;padding-bottom:40px;">
+  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;">
+    <h1 style="margin:0;font-size:20px;font-weight:700;">系统设置与实验室只读接口大全</h1>
+    <div style="display:flex;gap:12px;">
+      <a href="/docs" class="btn-solid btn-solid--secondary btn-solid--sm">Swagger /docs</a>
+      <button type="button" class="btn-solid btn-solid--positive btn-solid--sm"
+        hx-post="/partials/settings/proxy-test" hx-target="#proxy-feedback" hx-swap="innerHTML">一键连通自检</button>
+    </div>
+  </div>
+
+  <div class="settings-grid">
+    <!-- 左栏 672px：本机系统设置 3 组卡片 -->
+    <div style="display:flex;flex-direction:column;gap:16px;">
+      <section class="ts-card">
+        <h2 style="margin:0 0 12px;font-size:15px;font-weight:700;">代理与网络设置（免重启热生效）</h2>
+        <form hx-post="/partials/settings/proxy" hx-target="#proxy-feedback" hx-swap="innerHTML"
+          style="display:flex;flex-direction:column;gap:10px;">
+          <div class="setting-row setting-row--active">
+            <span style="font-size:13px;font-weight:600;">启用海外 VPN 代理分流</span>
+            <select name="enabled" class="ts-select" style="height:32px;width:120px;">
+              <option value="true" {% if settings.vpn_proxy_enabled %}selected{% endif %}>已启用</option>
+              <option value="false" {% if not settings.vpn_proxy_enabled %}selected{% endif %}>已关闭</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <span style="font-size:13px;">代理协议</span>
+            <select name="scheme" class="ts-select" style="height:32px;width:146px;">
+              <option value="http" {% if settings.vpn_proxy_scheme == "http" %}selected{% endif %}>HTTP</option>
+              <option value="socks5" {% if settings.vpn_proxy_scheme == "socks5" %}selected{% endif %}>SOCKS5</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <span style="font-size:13px;">代理主机与端口</span>
+            <div style="display:flex;gap:8px;">
+              <input name="host" value="{{ settings.vpn_proxy_host }}" class="ts-input" style="height:32px;width:120px;" />
+              <input name="port" value="{{ settings.vpn_proxy_port }}" class="ts-input" style="height:32px;width:96px;" />
+            </div>
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:6px;">
+            <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm"
+              hx-post="/partials/settings/proxy-test" hx-target="#proxy-feedback" hx-swap="innerHTML">测试代理连通性</button>
+            <button type="submit" class="btn-solid btn-solid--primary btn-solid--sm">保存并热重载</button>
+          </div>
+        </form>
+        <div id="proxy-feedback" style="margin-top:10px;font-size:12.5px;"></div>
+      </section>
+
+      <section class="ts-card">
+        <h2 style="margin:0 0 12px;font-size:15px;font-weight:700;">百度网盘 SVIP 与暂存目录闸门</h2>
+        <div style="display:flex;flex-direction:column;gap:8px;font-size:13px;">
+          <div class="setting-row">
+            <span class="text-secondary">本机 OpenList 网关</span>
+            <code>{{ settings.openlist_url }}</code>
+          </div>
+          <div class="setting-row">
+            <span class="text-secondary">网盘权威根目录</span>
+            <code class="text-ok">{{ settings.openlist_root }}</code>
+          </div>
+          <div class="setting-row">
+            <span class="text-secondary">专用暂存文件夹</span>
+            <span style="display:inline-flex;align-items:center;gap:8px;">
+              <code style="font-size:12px;">{{ settings.staging_dir }}</code>
+              <button type="button" class="btn-solid btn-solid--positive btn-solid--xs"
+                hx-post="/api/staging/cleanup" hx-swap="none">检空</button>
+            </span>
+          </div>
+        </div>
+      </section>
+
+      <section class="ts-card">
+        <h2 style="margin:0 0 12px;font-size:15px;font-weight:700;">自动化调度（APScheduler）</h2>
+        <div style="display:flex;flex-direction:column;gap:8px;font-size:13px;">
+          {% for job in settings.scheduler_jobs %}
+          <div class="setting-row">
+            <span class="text-secondary">{{ job.job_id }}</span>
+            <code>{{ job.cron }}</code>
+          </div>
+          {% else %}
+          <div class="setting-row">
+            <span class="text-secondary">paper_fetch_job / enrich_metadata_job</span>
+            <code>0 2 * * * / 30 3 * * *</code>
+          </div>
+          {% endfor %}
+        </div>
+      </section>
+    </div>
+
+    <!-- 右栏 672px：实验室端只读接口大全与接入代码 -->
+    <div style="display:flex;flex-direction:column;gap:16px;" x-data="{ lang: 'python' }">
+      <section class="ts-card">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
+          <h2 style="margin:0;font-size:15px;font-weight:700;">实验室只读接口大全（127.0.0.1:8100）</h2>
+          <span class="ts-pill ts-pill--ok">免翻墙 · 离线解耦</span>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;font-size:12.5px;">
+          <div class="ts-card" style="padding:10px 12px;background:#1B1E24;">
+            <strong class="text-ok">GET /api/datasets</strong>
+            <div class="text-muted">获取百度网盘权威清单（支持 ?refresh=true 强制刷新）</div>
+          </div>
+          <div class="ts-card" style="padding:10px 12px;background:#1B1E24;">
+            <strong class="text-ok">POST /api/datasets/diff</strong>
+            <div class="text-muted">提交实验室本地已有数据集名，一键返回缺失差集</div>
+          </div>
+          <div class="ts-card" style="padding:10px 12px;background:#1B1E24;">
+            <strong class="text-ok">GET /api/datasets/search?q=ett-h1</strong>
+            <div class="text-muted">按归一化名称、别名与领域精准定位下载入口</div>
+          </div>
+          <div class="ts-card" style="padding:10px 12px;background:#1B1E24;">
+            <strong class="text-ok">POST /api/datasets/{name_or_id}/pull</strong>
+            <div class="text-muted">免翻墙经本地 OpenList 走 SVIP 满速落盘并自动校验 SHA256</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="ts-card">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn-solid btn-solid--xs" :class="lang === 'python' ? 'btn-solid--primary' : 'btn-solid--secondary'" @click="lang = 'python'">Python httpx</button>
+            <button type="button" class="btn-solid btn-solid--xs" :class="lang === 'curl' ? 'btn-solid--primary' : 'btn-solid--secondary'" @click="lang = 'curl'">cURL Shell</button>
+          </div>
+          <span class="text-muted" style="font-size:12px;">本机关机仍可 7×24h 拉取</span>
+        </div>
+
+        <div class="prose-ts" x-show="lang === 'python'">
+          <pre><code class="language-python">import httpx
+
+BASE = "http://127.0.0.1:8100"
+diff = httpx.post(f"{BASE}/api/datasets/diff", json={"local_dataset_names": ["Weather"]}).json()
+resp = httpx.post(f"{BASE}/api/datasets/ett-h1/pull", json={"target_dir": "/data/ts/etth1"}, timeout=600)
+resp.raise_for_status()
+print(resp.json()["saved_path"])</code></pre>
+        </div>
+        <div class="prose-ts" x-show="lang === 'curl'">
+          <pre><code class="language-bash">curl -s http://127.0.0.1:8100/api/datasets/search?q=ett-h1
+curl -X POST http://127.0.0.1:8100/api/datasets/ett-h1/pull \
+  -H "Content-Type: application/json" \
+  -d '{"target_dir": "/data/ts/etth1", "verify_sha256": true}'</code></pre>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+{% endblock %}

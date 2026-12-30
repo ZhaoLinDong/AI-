@@ -74,7 +74,7 @@
       hx-get="/partials/datasets-table"
       hx-target="#datasets-grid-container" hx-swap="innerHTML">清空筛选</button>
     <button type="button" class="btn-solid btn-solid--positive btn-solid--sm"
-      onclick="tsPostJson('/api/papers/fetch', {source_keys:['openalex_iclr','openalex_icml','openalex_neurips']}, d => '已启动后台论文拉取与 AI 挖掘，请前往「流水线」查看实时进度！')">立即拉取新论文</button>
+      onclick="tsPostJson('/api/papers/fetch', {source_keys:['openalex_iclr','openalex_tkde'], keywords:['time series forecasting benchmark dataset']}, d => '已启动后台论文拉取与 AI 挖掘，请前往「流水线」查看实时进度！')">立即拉取新论文</button>
     <a href="/intake" class="btn-solid btn-solid--primary btn-solid--sm">前往人工入库</a>
   </div>
 </div>

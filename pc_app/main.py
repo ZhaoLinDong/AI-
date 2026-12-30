@@ -3,8 +3,11 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+import os
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
+import urllib.request
 
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
@@ -25,6 +28,31 @@ from shared.errors import register_problem_handlers
 from shared.openlist_client import OpenListClient
 
 SHARED_STATIC_DIR = Path(__file__).resolve().parents[1] / "shared" / "static"
+
+
+def _detect_initial_proxy(settings: AppSettings) -> ProxyConfig:
+    if not os.environ.get("TSM_VPN_PROXY_PORT"):
+        try:
+            sys_proxies = urllib.request.getproxies()
+            raw_url = sys_proxies.get("https") or sys_proxies.get("http") or ""
+            if raw_url:
+                parsed = urlparse(raw_url if "://" in raw_url else f"http://{raw_url}")
+                scheme = parsed.scheme.lower()
+                if scheme in ("http", "socks5") and parsed.hostname and parsed.port:
+                    return ProxyConfig(
+                        scheme=scheme,  # type: ignore[arg-type]
+                        host=parsed.hostname,
+                        port=parsed.port,
+                        enabled=settings.vpn_proxy_enabled,
+                    )
+        except Exception:
+            pass
+    return ProxyConfig(
+        scheme=settings.vpn_proxy_scheme,
+        host=settings.vpn_proxy_host,
+        port=settings.vpn_proxy_port,
+        enabled=settings.vpn_proxy_enabled,
+    )
 
 
 def create_pc_app(
@@ -56,12 +84,7 @@ def create_pc_app(
             try:
                 resolved_proxy = ProxyConfigService(session).get_proxy()
             except MissingConfigError:
-                resolved_proxy = ProxyConfig(
-                    scheme=settings.vpn_proxy_scheme,
-                    host=settings.vpn_proxy_host,
-                    port=settings.vpn_proxy_port,
-                    enabled=settings.vpn_proxy_enabled,
-                )
+                resolved_proxy = _detect_initial_proxy(settings)
 
     resolved_storage = storage
     if resolved_storage is None and settings.openlist_username.strip() and settings.openlist_password.strip():

@@ -58,7 +58,7 @@
 
       <div style="display:flex;flex-direction:column;gap:9px;margin-top:auto;">
         <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm"
-          onclick="tsPostJson('/api/papers/fetch', {source_keys:['openalex_iclr','openalex_icml','openalex_neurips']}, d => '已启动论文拉取与 AI 数据集挖掘（' + d.sources_count + ' 个学术源），下方实时日志将每 3 秒自动更新！').then(d => { if (d) window.dispatchEvent(new CustomEvent('ts-show-live-logs')); })">立即拉取新论文</button>
+          onclick="tsPostJson('/api/papers/fetch', {source_keys:['openalex_iclr','openalex_tkde'], keywords:['time series forecasting benchmark dataset']}, d => '已启动论文拉取与 AI 数据集挖掘（' + d.sources_count + ' 个学术源），下方实时日志将每 3 秒自动更新！').then(d => { if (d) window.dispatchEvent(new CustomEvent('ts-show-live-logs')); })">立即拉取新论文</button>
         <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm"
           onclick="tsPostJson('/api/enrich/trigger', {}, d => '已触发独立 AI 联网补全（状态：' + (d.status || 'accepted') + '）')">触发 AI 联网补全</button>
         <button type="button" class="btn-solid btn-solid--positive btn-solid--sm"

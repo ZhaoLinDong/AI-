@@ -101,14 +101,15 @@ def _run_fetch_job(
             _append_log(pipeline_logs, "WARN", "未配置大模型客户端，跳过自动 PDF 解析与 AI 数据集提取")
             return
 
-        pending_papers = list(
+        all_fetched = list(
             session.exec(
                 select(Paper)
                 .where(Paper.status == "fetched")
-                .order_by(Paper.created_at.desc())
-                .limit(max_papers_per_run)
+                .order_by(Paper.year.desc(), Paper.created_at.desc())
             ).all()
         )
+        all_fetched.sort(key=lambda p: (0 if (p.pdf_url or "").strip() else 1, -p.year))
+        pending_papers = all_fetched[:max_papers_per_run]
         if not pending_papers:
             _append_log(pipeline_logs, "INFO", "当前无待解析新论文，采集流水线结束。")
             return
@@ -265,20 +266,28 @@ def trigger_fetch_papers(
         )
 
     job_id = f"fetch_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    proxy_cfg = request.app.state.proxy_cfg
+    proxy_desc = proxy_cfg.url if (proxy_cfg is not None and getattr(proxy_cfg, "url", None)) else "直连"
+    pipeline_logs = getattr(request.app.state, "pipeline_logs", None)
+    _append_log(
+        pipeline_logs,
+        "INFO",
+        f"已受理拉取任务 {job_id}（学术源：{', '.join(payload.source_keys)}，海外通道代理：{proxy_desc}）",
+    )
     background_tasks.add_task(
         _run_fetch_job,
         request.app.state.engine,
         payload.source_keys,
         payload.keywords,
         payload.force_full,
-        request.app.state.proxy_cfg,
+        proxy_cfg,
         request.app.state.retry_wait_seconds,
         workspace_dir=request.app.state.workspace_dir,
         staging_dir=getattr(request.app.state, "staging_dir", None),
         ai_client=request.app.state.ai_client,
         storage=getattr(request.app.state, "storage", None),
         openlist_root=getattr(request.app.state, "openlist_root", "/ts_dataset_mirror"),
-        pipeline_logs=getattr(request.app.state, "pipeline_logs", None),
+        pipeline_logs=pipeline_logs,
     )
     return {
         "job_id": job_id,

@@ -93,6 +93,10 @@ class ProxyConfigService:
 
 
 class HttpClientFactory:
+    _DEFAULT_HEADERS = {
+        "User-Agent": "TS-MIRROR/0.1 (Time Series Dataset Mirror; mailto:research@local.invalid)",
+    }
+
     @staticmethod
     def build_client(
         channel: Literal["overseas", "domestic"],
@@ -102,7 +106,19 @@ class HttpClientFactory:
         if channel == "domestic":
             if proxy_cfg is not None:
                 raise ValueError("国内直连通道禁止传入海外代理配置。")
-            return httpx.Client(proxy=None, trust_env=False, timeout=timeout, follow_redirects=True)
+            return httpx.Client(
+                proxy=None,
+                trust_env=False,
+                timeout=timeout,
+                follow_redirects=True,
+                headers=HttpClientFactory._DEFAULT_HEADERS,
+            )
 
         proxy_url = proxy_cfg.url if proxy_cfg is not None else None
-        return httpx.Client(proxy=proxy_url, trust_env=False, timeout=timeout, follow_redirects=True)
+        return httpx.Client(
+            proxy=proxy_url,
+            trust_env=False,
+            timeout=timeout,
+            follow_redirects=True,
+            headers=HttpClientFactory._DEFAULT_HEADERS,
+        )

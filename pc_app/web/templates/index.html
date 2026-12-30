@@ -152,7 +152,7 @@
         />
         <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;">
           <button type="button" class="btn-solid btn-solid--positive btn-solid--sm"
-            onclick="tsPostJson('/api/papers/fetch', {source_keys:['openalex_iclr','openalex_icml','openalex_neurips']}, d => '已启动论文拉取与 AI 数据集挖掘（' + d.sources_count + ' 个学术源），可前往「流水线」查看实时进度！')">拉取新论文</button>
+            onclick="tsPostJson('/api/papers/fetch', {source_keys:['openalex_iclr','openalex_tkde'], keywords:['time series forecasting benchmark dataset']}, d => '已启动论文拉取与 AI 数据集挖掘（' + d.sources_count + ' 个学术源），可前往「流水线」查看实时进度！')">拉取新论文</button>
           <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm"
             onclick="tsPostJson('/api/datasets/dedup-check', {dry_run:true}, d => '全库去重检验完成：状态 ' + d.status + '（共 ' + d.total_datasets + ' 份）')">一键去重检验</button>
           <button type="button" class="btn-solid btn-solid--primary btn-solid--sm"

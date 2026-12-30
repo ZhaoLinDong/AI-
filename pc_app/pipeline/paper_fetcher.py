@@ -449,12 +449,18 @@ def fetch_papers(
         raise ValueError("keywords 不能为空，请至少提供一个检索关键词")
 
     spec = SOURCE_REGISTRY[source_key]
-    query_str = " OR ".join(cleaned_kw)
+    if spec.channel == "overseas":
+        ascii_kw = [k for k in cleaned_kw if k.isascii()]
+        effective_kw = ascii_kw or cleaned_kw
+    else:
+        cn_kw = [k for k in cleaned_kw if not k.isascii()]
+        effective_kw = cn_kw or cleaned_kw
+    query_str = " OR ".join(effective_kw)
     client = HttpClientFactory.build_client(spec.channel, proxy_cfg=proxy_cfg if spec.channel == "overseas" else None)
 
     try:
         if spec.provider == "openalex":
-            filters = ["type:article|conference-paper|proceedings-article"]
+            filters = ["type:article|conference-paper"]
             if spec.issn:
                 filters.append(f"primary_location.source.issn:{spec.issn}")
             params: dict[str, Any] = {

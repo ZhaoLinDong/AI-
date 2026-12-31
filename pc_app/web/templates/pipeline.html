@@ -127,12 +127,12 @@
         <script id="dag-graph-json" type="application/json">{{ graph_json_str|safe }}</script>
       </section>
 
-      <!-- 底部双用面板：实时采集日志 / 折叠检查点日志 & 三文档只读预览 -->
+      <!-- 底部双用面板：实时采集日志（默认开启每 3 秒自动刷新） / 折叠检查点日志 & 三文档只读预览 -->
       <section
         id="docs-panel"
         class="ts-card"
         style="min-height:336px;display:flex;flex-direction:column;gap:12px;"
-        x-data="{ activeTab: '{{ 'job_log' if initial_log_ctx else 'live_logs' }}' }"
+        x-data="{ activeTab: 'live_logs' }"
         @ts-show-live-logs.window="activeTab = 'live_logs'; if (window.htmx) window.htmx.ajax('GET', '/partials/pipeline/live-logs', { target: '#pipeline-bottom-panel', swap: 'innerHTML' });"
       >
         <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid #343A46;padding-bottom:10px;">
@@ -163,14 +163,7 @@
         </div>
 
         <div id="pipeline-bottom-panel">
-          {% if initial_log_ctx %}
-            {% set item = initial_log_ctx.item %}
-            {% set dataset_name = initial_log_ctx.dataset_name %}
-            {% set failure_logs = initial_log_ctx.failure_logs %}
-            {% include "partials/job_log.html" %}
-          {% else %}
-            {% include "partials/live_logs.html" %}
-          {% endif %}
+          {% include "partials/live_logs.html" %}
         </div>
       </section>
     </div>

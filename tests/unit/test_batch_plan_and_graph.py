@@ -350,3 +350,36 @@ def test_tc_t41_st_002_sqlite_saver_persists_checkpoint_and_resumes_by_thread_id
         assert executed_indices == [0, 1]
         assert final_state["succeeded_ids"] == [1, 2]
         assert final_state["staging_is_empty"] is True
+
+
+def test_tc_t82_chunked_plan_batch_splits_large_queue_into_safe_chunks() -> None:
+    """TC-T82-CHUNK-001 [BVA/防截断] 超过 8 份数据集时自动分片规划（8+8+3），避免单次 LLM 输出超 max_tokens 截断失败。"""
+    import json
+
+    class _EchoChunkAI:
+        def __init__(self) -> None:
+            self.chunk_sizes: list[int] = []
+
+        def create(self, *, response_model: type[T], messages: list[dict[str, str]], **_: Any) -> T:
+            payload = json.loads(messages[-1]["content"])
+            ds_list = payload["datasets"]
+            self.chunk_sizes.append(len(ds_list))
+            tasks = [
+                {
+                    "dataset_id": d["dataset_id"],
+                    "slug": d["slug"],
+                    "branch_type": "direct_download",
+                    "source_url": d["access_url"],
+                    "download_tool": "httpx",
+                    "target_mirror_dir": f"/ts_dataset_mirror/datasets/{d['slug']}/",
+                    "plan_rationale": "ok",
+                }
+                for d in ds_list
+            ]
+            return response_model.model_validate({"batch_id": payload["batch_id"], "tasks": tasks})
+
+    datasets = [_ds(i, f"ds_{i}", f"DS-{i}") for i in range(1, 20)]
+    ai = _EchoChunkAI()
+    plan = plan_batch_tasks("batch_chunk_19", datasets, ai, retry_wait_seconds=0.0)
+    assert ai.chunk_sizes == [8, 8, 3]
+    assert [t.dataset_id for t in plan.tasks] == list(range(1, 20))

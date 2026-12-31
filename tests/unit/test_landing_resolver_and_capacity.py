@@ -255,6 +255,7 @@ def test_tc_t81_ep_007_code_build_without_readme_link_runs_script_with_builder_p
     [
         "https://physionet.org/content/eicu-crd/2.0/",
         "https://physionet.org/content/mimiciv/1.0/",
+        "https://www.kaggle.com/datasets/philiphyde1/time-series-supply-chain-dataset",
     ],
 )
 def test_tc_t81_dt_001_physionet_restricted_domain_blocked_early(tmp_path: Path, restricted_url: str) -> None:

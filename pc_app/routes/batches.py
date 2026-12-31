@@ -117,7 +117,7 @@ def _run_batch_background(
         except Exception as exc:
             job_row = session.get(BatchJob, batch_id)
             if job_row is not None and job_row.status == "planning":
-                job_row.status = "paused_cleanup"
+                session.delete(job_row)
                 session.commit()
             _log("ERROR", f"批次 {batch_id} 执行失败：{exc}")
             update_pipeline_state(

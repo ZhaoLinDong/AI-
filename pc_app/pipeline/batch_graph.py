@@ -55,7 +55,7 @@ PLAN_BATCH_SYSTEM_PROMPT = """你是时序预测数据集自动化采集规划�
 2. drive.google.com 链接 → branch_type="direct_download", download_tool="gdown"；
 3. huggingface.co/datasets/ 链接 → branch_type="direct_download", download_tool="huggingface_hub"；
 4. 直接指向 .csv/.zip/.tar.gz/.npz/GitHub Raw 或 UCI 详情页直链 → branch_type="direct_download", download_tool="httpx"；
-5. 指向 Git 代码仓库根目录（如 github.com/owner/repo 或 .git 或需脚本构建）→ branch_type="code_build", download_tool="gitpython"；
+5. 凡指向 Git 代码仓库根目录（如 github.com/owner/repo 或 gitlab.com/owner/repo 或 .git），即使输入中 acquisition_type 标注为 direct_download，也必须强制规划为 branch_type="code_build", download_tool="gitpython"；
 6. 严禁篡改或编造输入清单之外的 source_url 与 dataset_id，必须原样保留每个数据集的 access_url 作为 source_url。"""
 
 
@@ -240,25 +240,14 @@ def _validate_plan_against_inputs(plan: BatchExecutionPlan, datasets: list[Datas
             )
 
 
-def plan_batch_tasks(
+def _plan_single_chunk(
     batch_id: str,
     datasets: list[DatasetDTO],
     ai_client: StructuredAIClient,
     *,
-    max_retries: int = 3,
-    retry_wait_seconds: float = 0.5,
+    max_retries: int,
+    retry_wait_seconds: float,
 ) -> BatchExecutionPlan:
-    if not datasets:
-        raise BatchPlanningError("批次待下载数据集列表不能为空")
-
-    seen_ids: set[int] = set()
-    for ds in datasets:
-        if ds.dataset_id in seen_ids:
-            raise BatchPlanningConflictError(f"批次内存在重复 dataset_id={ds.dataset_id}")
-        seen_ids.add(ds.dataset_id)
-        if not ds.access_url.strip():
-            raise BatchPlanningError(f"数据集 {ds.name} (id={ds.dataset_id}) 缺失 access_url，禁止编造链接，请人工补全")
-
     payload_text = json.dumps(
         {
             "batch_id": batch_id,
@@ -318,6 +307,57 @@ def plan_batch_tasks(
                 raise BatchPlanningError(f"plan_batch 连续 {max_retries} 次校验失败: {exc}") from exc
 
     raise BatchPlanningError(f"plan_batch 校验失败: {last_err}")
+
+
+def plan_batch_tasks(
+    batch_id: str,
+    datasets: list[DatasetDTO],
+    ai_client: StructuredAIClient,
+    *,
+    max_retries: int = 3,
+    retry_wait_seconds: float = 0.5,
+    chunk_size: int = 8,
+    on_progress: Callable[[str], None] | None = None,
+) -> BatchExecutionPlan:
+    if not datasets:
+        raise BatchPlanningError("批次待下载数据集列表不能为空")
+
+    seen_ids: set[int] = set()
+    for ds in datasets:
+        if ds.dataset_id in seen_ids:
+            raise BatchPlanningConflictError(f"批次内存在重复 dataset_id={ds.dataset_id}")
+        seen_ids.add(ds.dataset_id)
+        if not ds.access_url.strip():
+            raise BatchPlanningError(f"数据集 {ds.name} (id={ds.dataset_id}) 缺失 access_url，禁止编造链接，请人工补全")
+
+    step = max(1, chunk_size)
+    if len(datasets) <= step:
+        return _plan_single_chunk(
+            batch_id,
+            datasets,
+            ai_client,
+            max_retries=max_retries,
+            retry_wait_seconds=retry_wait_seconds,
+        )
+
+    all_tasks: list[BatchTaskPlanItem] = []
+    total = len(datasets)
+    total_chunks = (total + step - 1) // step
+    for chunk_idx in range(total_chunks):
+        chunk = datasets[chunk_idx * step : (chunk_idx + 1) * step]
+        if on_progress is not None:
+            on_progress(
+                f"正在分段规划批次 {batch_id}（第 {chunk_idx + 1}/{total_chunks} 组，共 {len(chunk)} 份 / 总计 {total} 份）..."
+            )
+        chunk_plan = _plan_single_chunk(
+            batch_id,
+            chunk,
+            ai_client,
+            max_retries=max_retries,
+            retry_wait_seconds=retry_wait_seconds,
+        )
+        all_tasks.extend(chunk_plan.tasks)
+    return BatchExecutionPlan(batch_id=batch_id, tasks=all_tasks)
 
 
 @contextmanager
@@ -600,7 +640,13 @@ def run_batch(
 
     def _plan_node(_state: BatchGraphState) -> dict[str, Any]:
         _emit("plan_batch", "active", f"独立 AI 会话规划批次 {batch_id}（候选 {len(ds_dtos)} 份，单批容量上限 {max_batch_bytes / (1024**3):.2f} GB）...")
-        plan = plan_batch_tasks(batch_id, ds_dtos, ai_client, retry_wait_seconds=0.0)
+        plan = plan_batch_tasks(
+            batch_id,
+            ds_dtos,
+            ai_client,
+            retry_wait_seconds=0.0,
+            on_progress=lambda msg: _emit("plan_batch", "active", msg),
+        )
         item_map: dict[int, int] = {}
         for task in plan.tasks:
             item = BatchItem(

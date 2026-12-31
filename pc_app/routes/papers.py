@@ -382,7 +382,7 @@ def _run_fetch_job(
                     except Exception as exc:
                         job_row = session.get(BatchJob, batch_id)
                         if job_row is not None and job_row.status == "planning":
-                            job_row.status = "paused_cleanup"
+                            session.delete(job_row)
                             session.commit()
                         update_pipeline_state(pipeline_state, failed="batch_sync")
                         _append_log(pipeline_logs, "ERROR", f"批次 {batch_id} 执行异常：{exc}")

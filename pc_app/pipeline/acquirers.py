@@ -31,6 +31,7 @@ _HTML_PREFIXES = (b"<!doctype html", b"<html", b"<head", b"<body")
 _DATA_EXTENSIONS = (".zip", ".tar.gz", ".tgz", ".csv", ".parquet", ".npz", ".npy", ".h5", ".hdf5", ".xlsx", ".gz", ".7z", ".ts")
 _RESTRICTED_DOMAINS: dict[str, str] = {
     "physionet.org": "该链接为受限实名医学库（PhysioNet），需实名认证并签协议登录后人工获取，无法匿名自动下载",
+    "kaggle.com": "该链接为 Kaggle 平台受限数据集，需登录账号或配置 Kaggle API Token 后人工获取，无法匿名自动下载",
 }
 _ZENODO_RECORD_RE = re.compile(r"zenodo\.org/records?/(\d+)", re.IGNORECASE)
 _UCI_ZIP_RE = re.compile(r"/static/public/\d+/[^\s\"'<>]+\.zip", re.IGNORECASE)

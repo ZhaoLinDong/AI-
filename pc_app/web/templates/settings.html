@@ -65,7 +65,7 @@
             <span style="display:inline-flex;align-items:center;gap:8px;">
               <code style="font-size:12px;">{{ settings.staging_dir }}</code>
               <button type="button" class="btn-solid btn-solid--positive btn-solid--xs"
-                hx-post="/api/staging/cleanup" hx-swap="none">检空</button>
+                onclick="tsPostJson('/api/staging/cleanup', {}, d => d.is_empty ? '暂存目录已清空检空通过（0 B）！' : '暂存目录仍有残留文件，请重试')">检空</button>
             </span>
           </div>
           <div class="setting-row">

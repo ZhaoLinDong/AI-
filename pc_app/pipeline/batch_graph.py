@@ -20,8 +20,9 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlmodel import Session, select
 from tenacity import Retrying, retry_if_exception_type, stop_after_attempt, wait_fixed
 
-from pc_app.db import BatchItem, BatchJob, Dataset, FailureLog
+from pc_app.db import BatchItem, BatchJob, Dataset, FailureLog, Paper, PaperDataset
 from pc_app.pipeline.acquirers import (
+    DEFAULT_HF_BENCHMARK_REPOS,
     AcquireArtifact,
     CapacityOverflowError,
     RestrictedSourceError,
@@ -56,7 +57,8 @@ PLAN_BATCH_SYSTEM_PROMPT = """你是时序预测数据集自动化采集规划�
 3. huggingface.co/datasets/ 链接 → branch_type="direct_download", download_tool="huggingface_hub"；
 4. 直接指向 .csv/.zip/.tar.gz/.npz/GitHub Raw 或 UCI 详情页直链 → branch_type="direct_download", download_tool="httpx"；
 5. 凡指向 Git 代码仓库根目录（如 github.com/owner/repo 或 gitlab.com/owner/repo 或 .git），即使输入中 acquisition_type 标注为 direct_download，也必须强制规划为 branch_type="code_build", download_tool="gitpython"；
-6. 严禁篡改或编造输入清单之外的 source_url 与 dataset_id，必须原样保留每个数据集的 access_url 作为 source_url。"""
+6. 严禁篡改或编造输入清单之外的 source_url 与 dataset_id，必须原样保留每个数据集的 access_url 作为 source_url；
+7. expected_extensions 默认保留常见数据后缀列表 [".csv", ".zip", ".tar.gz", ".gz", ".xlsx", ".xls", ".json", ".txt", ".parquet", ".npz", ".h5", ".ts"]，避免误拒合法归档或表格文件。"""
 
 
 class BatchPlanningError(ValueError):
@@ -599,11 +601,21 @@ def run_batch(
     _emit("check_gate", "completed", "暂存目录为空（0 B），放行本批次")
 
     ds_rows: list[Dataset] = []
+    paper_repo_urls_by_dataset: dict[int, list[str]] = {}
     for ds_id in dataset_ids:
         ds = db.get(Dataset, ds_id)
         if ds is None:
             raise ValueError(f"数据集不存在: dataset_id={ds_id}")
         ds_rows.append(ds)
+        links = list(db.exec(select(PaperDataset).where(PaperDataset.dataset_id == ds_id)).all())
+        repos: list[str] = []
+        for lk in links:
+            paper_row = db.get(Paper, lk.paper_id)
+            if paper_row is not None and (paper_row.repo_url or "").strip():
+                url_clean = paper_row.repo_url.strip()
+                if url_clean not in repos:
+                    repos.append(url_clean)
+        paper_repo_urls_by_dataset[ds_id] = repos
     ds_dtos = [_dataset_to_dto(d) for d in ds_rows]
 
     job = db.get(BatchJob, batch_id)
@@ -769,6 +781,9 @@ def run_batch(
                         staging_dir,
                         proxy_cfg,
                         max_bytes=remaining_budget,
+                        ai_client=ai_client,
+                        fallback_repo_urls=paper_repo_urls_by_dataset.get(task.dataset_id, []),
+                        hf_benchmark_repos=list(DEFAULT_HF_BENCHMARK_REPOS),
                     )
             _emit(node_name, "completed", f"本地产物已就绪：{task.slug}")
             return {

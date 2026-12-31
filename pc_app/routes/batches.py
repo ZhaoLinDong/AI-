@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Query, Request
+from fastapi_problem.error import Problem
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
@@ -59,6 +60,12 @@ def _run_batch_background(
             pipeline_logs.append(f"[{datetime.now().strftime('%H:%M:%S')}] [{level}] {msg}")
 
     if storage is None or ai_client is None:
+        with Session(engine) as session:
+            zombie = session.get(BatchJob, batch_id)
+            if zombie is not None and zombie.status == "planning":
+                zombie.status = "failed"
+                zombie.staging_cleared = True
+                session.commit()
         _log("WARN", f"批次 {batch_id} 未启动：缺少 OpenList 存储或大模型配置。")
         update_pipeline_state(
             pipeline_state,
@@ -183,6 +190,55 @@ def list_batches(
     }
 
 
+def enqueue_single_dataset_batch(
+    session: Session,
+    background_tasks: BackgroundTasks,
+    request: Request,
+    dataset_id: int,
+) -> str | None:
+    staging = _staging_dir(request)
+    st = get_staging_status(staging, db=session)
+    if not st.is_empty:
+        return None
+    active = session.exec(
+        select(BatchJob).where(BatchJob.status.in_(["planning", "running"]))  # type: ignore[attr-defined]
+    ).first()
+    if active is not None:
+        return None
+
+    batch_id = f"batch_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    thread_id = f"lg_{batch_id}"
+    session.add(
+        BatchJob(
+            batch_id=batch_id,
+            thread_id=thread_id,
+            target_size=1,
+            max_batch_bytes=DEFAULT_MAX_BATCH_BYTES,
+            staged_bytes=0,
+            status="planning",
+            staging_cleared=False,
+        )
+    )
+    session.commit()
+
+    background_tasks.add_task(
+        _run_batch_background,
+        request.app.state.engine,
+        batch_id,
+        [dataset_id],
+        getattr(request.app.state, "storage", None),
+        request.app.state.ai_client,
+        staging,
+        request.app.state.workspace_dir,
+        request.app.state.proxy_cfg,
+        DEFAULT_MAX_BATCH_BYTES,
+        getattr(request.app.state, "openlist_root", "/ts_dataset_mirror"),
+        getattr(request.app.state, "pipeline_logs", None),
+        getattr(request.app.state, "pipeline_state", None),
+    )
+    return batch_id
+
+
 @router.post("/api/batches/trigger", status_code=202)
 def trigger_batch(
     payload: TriggerBatchRequest,
@@ -191,6 +247,18 @@ def trigger_batch(
 ) -> dict[str, Any]:
     staging = _staging_dir(request)
     with Session(request.app.state.engine) as session:
+        active_job = session.exec(
+            select(BatchJob).where(BatchJob.status.in_(["planning", "running"]))  # type: ignore[attr-defined]
+        ).first()
+        if active_job is not None:
+            raise Problem(
+                status=409,
+                title="Batch Already Running",
+                type_="urn:ts-mirror:problem:batch-already-running",
+                detail=f"批次 {active_job.batch_id} 正在执行中（status={active_job.status}），禁止重复并发触发。",
+                batch_id=active_job.batch_id,
+            )
+
         st = get_staging_status(staging, db=session)
         if not st.is_empty:
             raise StagingNotEmptyProblem(

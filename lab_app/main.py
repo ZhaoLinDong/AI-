@@ -5,7 +5,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from fastapi import FastAPI, Header, Query, Request, Response
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from fastapi_problem.error import Problem
@@ -267,13 +267,23 @@ def create_lab_app(
             raise UpstreamTimeoutProblem(detail=str(exc), retryable=True) from exc
 
         local_file = Path(res.saved_path)
-        data = local_file.read_bytes()
-        total = len(data)
+        total = local_file.stat().st_size
         filename = PurePosixPath(ds.mirror_path).name or local_file.name
         base_headers = {
             "Accept-Ranges": "bytes",
             "Content-Disposition": f'attachment; filename="{filename}"',
         }
+
+        def _iter_file_range(path: Path, offset: int, length: int, chunk_size: int = 262144):
+            with path.open("rb") as fh:
+                fh.seek(offset)
+                remaining = length
+                while remaining > 0:
+                    buf = fh.read(min(chunk_size, remaining))
+                    if not buf:
+                        break
+                    remaining -= len(buf)
+                    yield buf
 
         if range_header:
             m = _RANGE_RE.match(range_header.strip())
@@ -282,20 +292,20 @@ def create_lab_app(
                 end = int(m.group(2)) if m.group(2) else total - 1
                 end = min(end, total - 1)
                 if 0 <= start <= end < total:
-                    chunk = data[start : end + 1]
-                    return Response(
-                        content=chunk,
+                    part_len = end - start + 1
+                    return StreamingResponse(
+                        _iter_file_range(local_file, start, part_len),
                         status_code=206,
                         media_type="application/octet-stream",
                         headers={
                             **base_headers,
                             "Content-Range": f"bytes {start}-{end}/{total}",
-                            "Content-Length": str(len(chunk)),
+                            "Content-Length": str(part_len),
                         },
                     )
 
-        return Response(
-            content=data,
+        return StreamingResponse(
+            _iter_file_range(local_file, 0, total),
             status_code=200,
             media_type="application/octet-stream",
             headers={**base_headers, "Content-Length": str(total)},

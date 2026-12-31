@@ -600,9 +600,71 @@ body {
 /* 流水线监控页（260/1fr）与点阵画布 */
 .pipeline-grid {
   display: grid;
-  grid-template-columns: 260px 1fr;
+  grid-template-columns: 272px 1fr;
   gap: 16px;
   align-items: start;
+}
+
+.batch-items-scroll {
+  max-height: 310px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: #454D5C #181B20;
+}
+
+.batch-items-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.batch-items-scroll::-webkit-scrollbar-track {
+  background: #181B20;
+  border-radius: 3px;
+}
+
+.batch-items-scroll::-webkit-scrollbar-thumb {
+  background: #454D5C;
+  border-radius: 3px;
+}
+
+.batch-item-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #1B1E24;
+  border: 1px solid #343A46;
+  cursor: pointer;
+  font-size: 12.5px;
+  text-align: left;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.batch-item-row:hover {
+  border-color: var(--accent-teal-hover);
+  background: #232830;
+}
+
+.batch-item-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.batch-item-badge {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-weight: 600;
 }
 
 .dag-canvas {

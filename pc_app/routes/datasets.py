@@ -20,6 +20,7 @@ from pc_app.pipeline.doc_sync import (
     render_local_docs,
 )
 from pc_app.pipeline.enricher import enrich_pending_datasets
+from pc_app.routes.batches import enqueue_single_dataset_batch
 from shared.errors import (
     DuplicateDatasetProblem,
     OpenListGatewayProblem,
@@ -358,10 +359,15 @@ def create_dataset_from_url_endpoint(
 
         _sync_after_mutation(session, request)
         dto = build_dataset_dto(session, ds)
+        batch_id: str | None = None
+        if payload.run_immediately:
+            batch_id = enqueue_single_dataset_batch(session, background_tasks, request, ds.dataset_id)
 
     if payload.run_immediately:
-        background_tasks.add_task(lambda: None)
-        return JSONResponse(status_code=202, content={**dto.model_dump(), "queued_immediately": True})
+        return JSONResponse(
+            status_code=202,
+            content={**dto.model_dump(), "queued_immediately": True, "batch_id": batch_id},
+        )
     return JSONResponse(status_code=201, content=dto.model_dump())
 
 
@@ -394,12 +400,20 @@ def update_dataset_endpoint(
         if not norm_name:
             raise ValidationProblem(detail="数据集名称缺少有效字符")
 
+        final_acq_type = payload.acquisition_type if payload.acquisition_type is not None else ds.acquisition_type
+        final_url = payload.access_url.strip() if payload.access_url is not None else ds.access_url
+        if final_acq_type == "direct_download" and not final_url:
+            raise ValidationProblem(
+                detail="direct_download 类型必须提供非空 access_url，不可将直链清空。",
+                errors=[{"loc": ["body", "access_url"], "msg": "access_url required for direct_download"}],
+            )
+
         ds.name = target_name
         ds.normalized_name = norm_name
         if payload.acquisition_type is not None:
             ds.acquisition_type = payload.acquisition_type
         if payload.access_url is not None:
-            ds.access_url = payload.access_url.strip()
+            ds.access_url = final_url
         if payload.access_method is not None:
             ds.access_method = payload.access_method.strip()
         if payload.domain is not None:
@@ -422,7 +436,11 @@ def update_dataset_endpoint(
 
 
 @router.post("/{dataset_id}/redownload", status_code=202)
-def redownload_dataset_endpoint(dataset_id: int, request: Request) -> dict[str, Any]:
+def redownload_dataset_endpoint(
+    dataset_id: int,
+    background_tasks: BackgroundTasks,
+    request: Request,
+) -> dict[str, Any]:
     with Session(request.app.state.engine) as session:
         ds = session.get(Dataset, dataset_id)
         if ds is None:
@@ -438,10 +456,14 @@ def redownload_dataset_endpoint(dataset_id: int, request: Request) -> dict[str, 
             log.resolved = True
         session.commit()
         _sync_after_mutation(session, request)
+        batch_id: str | None = None
+        if ds.access_url.strip():
+            batch_id = enqueue_single_dataset_batch(session, background_tasks, request, dataset_id)
         return {
             "dataset_id": dataset_id,
             "status": "pending",
             "resolved_failures": len(unresolved),
+            "batch_id": batch_id,
         }
 
 
@@ -539,4 +561,9 @@ def trigger_enrich_endpoint(
             )
         except LookupError as exc:
             raise ResourceNotFoundProblem(detail=str(exc)) from exc
+    pipeline_logs = getattr(request.app.state, "pipeline_logs", None)
+    if pipeline_logs is not None:
+        pipeline_logs.append(
+            f"[{datetime.now().strftime('%H:%M:%S')}] [INFO] AI 联网补全完成：扫描 {report.scanned} 份，补全 {report.enriched} 份，跳过 {report.skipped} 份，失败 {report.failed} 份。"
+        )
     return report.model_dump()

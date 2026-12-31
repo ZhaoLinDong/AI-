@@ -343,3 +343,66 @@ def test_tc_t83_ep_002_settings_renders_80gb_limit_and_builder_python_path(env: 
     assert "80 GB" in html
     assert "代码构建解释器" in html
     assert cfg["builder_python"] in html
+
+
+def test_tc_t83_ep_003_sidebar_batch_items_scrollable_and_clear_batch_history_works(env: dict[str, Any]) -> None:
+    """TC-T83-EP-003 [EP/UI] 左侧批次项固定高度可滚动不撑变形、未运行项显示待执行；清空批次后左侧列表立即消失且保持文档一致。"""
+    with Session(env["engine"]) as session:
+        job = BatchJob(batch_id="batch_big_15", thread_id="lg_big_15", target_size=15, status="running", staging_cleared=False)
+        session.add(job)
+        session.flush()
+        for i in range(1, 16):
+            ds = Dataset(
+                slug=f"item_{i}", name=f"Long Dataset Name {i}", normalized_name=f"item{i}",
+                acquisition_type="direct_download", access_url=f"https://example.org/{i}.csv",
+                access_method="direct", status="failed" if i <= 2 else "pending",
+            )
+            session.add(ds)
+            session.flush()
+            assert ds.dataset_id is not None
+            it = BatchItem(
+                batch_id="batch_big_15", dataset_id=ds.dataset_id, branch_type="direct_download",
+                checkpoint_ok=False, retry_count=3 if i <= 2 else 0,
+            )
+            session.add(it)
+            session.flush()
+            if i <= 2:
+                assert it.item_id is not None
+                session.add(
+                    FailureLog(
+                        dataset_id=ds.dataset_id, item_id=it.item_id, dataset_name=ds.name,
+                        retry_count=3, error_reason="err", resolved=False,
+                    )
+                )
+        session.commit()
+
+    page_html = env["client"].get("/pipeline").text
+    assert "batch-items-scroll" in page_html
+    assert "待执行" in page_html
+
+    res = env["client"].post("/api/pipeline/clear-stale", json={"clear_batch_history": True})
+    assert res.status_code == 200
+    assert res.json()["removed_batches"] >= 1
+
+    after_html = env["client"].get("/pipeline").text
+    assert "暂无运行批次" in after_html
+    assert "batch_big_15" not in after_html
+
+
+def test_tc_t83_st_001_startup_recovers_orphaned_running_batch_after_power_outage(tmp_path: Path) -> None:
+    """TC-T83-ST-001 [ST/断电恢复] 服务启动时自动将断电遗留的 running 批次恢复为 paused_cleanup，避免清空暂存 503 死锁。"""
+    ws = tmp_path / "ws_reboot"
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'reboot.db'}")
+    init_db(engine)
+    with Session(engine) as session:
+        session.add(BatchJob(batch_id="batch_powercut", thread_id="lg_powercut", target_size=5, status="running"))
+        session.commit()
+
+    app = create_pc_app(engine=engine, workspace_dir=ws, retry_wait_seconds=0.0, enable_scheduler=False)
+    client = TestClient(app)
+    (ws / "staging_datasets" / "leftover.tmp").write_bytes(b"abc")
+
+    cl = client.post("/api/staging/cleanup")
+    assert cl.status_code == 200
+    assert cl.json()["is_empty"] is True
+    engine.dispose()

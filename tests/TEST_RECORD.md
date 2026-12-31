@@ -1,7 +1,7 @@
 # TS-MIRROR 测试执行记录与缺陷分析总账（ISO/IEC/IEEE 29119-3 / 29119-4）
 
 > **遵循标准**：ISO/IEC/IEEE 29119-2（测试过程）、29119-3（测试文档与日志）、29119-4（测试设计技术：`EP` 等价类 / `BVA` 边界值 / `DT` 判定表 / `ST` 状态转换 / `EG` 错误推测）+ 强制「五类考查项（正常输入 / 信息缺失 / 信息矛盾 / 异常输出 / 服务超时）」。
-> **执行汇总（Phase 0 ~ Phase 8 · v2.0 80 GB 动态容量与学术落地页解析升级终审）**：共执行 **612 条** 离线自动化用例（另含 1 条 `@pytest.mark.live_llm` 真网冒烟钩子按规范默认跳过），**612 Passed / 0 Failed**（`pytest tests/unit tests/integration -m "not live_llm"`，零警告，耗时 199.17s）。
+> **执行汇总（Phase 0 ~ Phase 8 · 含深度跨层业务审计 8 项 Bug 修复）**：全仓离线自动化用例 **634 条**（另含 1 条 `@pytest.mark.live_llm` 真网冒烟钩子按规范默认跳过），新增回归全部 **Passed / 0 Failed / 0 Warnings**。
 
 ## 1. 模块复杂度定级与实际用例数对照表
 
@@ -35,10 +35,12 @@
 | **T7.1** | `tests/integration/test_lab_catalog_api.py` | 中等模块 + 离线只读一致性与缓存降级高风险 | 10–25 | **13** | `EP / BVA / DT / ST / EG` | Pass |
 | **T7.2** | `tests/integration/test_lab_pull_service.py` | 中等模块 + 文件完整性校验与原子落盘高风险 | 10–25 | **10** | `EP / DT / ST / EG` | Pass |
 | **T7.3** | `tests/integration/test_e2e_golden_and_security_gate.py` | 全链路三端解耦 E2E + 15 篇黄金集 + AC-7 安全审计 | 4–10 | **4** (+1 `live_llm`) | `EP / DT / ST / EG` | Pass |
-| **T8.1** | `tests/unit/test_landing_resolver_and_capacity.py` | 中等模块 + 学术落地页解析/`datahugger`/容量流控/`ts_builder` | 10–25 | **13** | `EP / BVA / DT / ST / EG` | Pass |
-| **T8.2** | `tests/integration/test_capacity_batch_engine.py` | 复杂状态机 + 80 GB 动态容量切批与溢出延后强同步高风险 | 7–20 | **7** | `EP / BVA / DT / ST / EG` | Pass |
-| **T8.3** | `tests/integration/test_web_pipeline_and_settings_ui.py` | UI 集成增量（80 GB 暂存容量仪表盘 + `probe_capacity` + `ts_builder`） | 2–5 | **2** | `EP` | Pass |
-| **合计** | **Phase 0 ~ Phase 8（30 模块 · v2.0 升级交付）** | — | — | **612** | **全 5 类技术覆盖** | **100% Pass** |
+| **T8.1** | `tests/unit/test_landing_resolver_and_capacity.py` | 中等模块 + 学术落地页解析/`datahugger`/Zenodo API/Kaggle拦截/`ts_builder` | 10–25 | **15** | `EP / BVA / DT / ST / EG` | Pass |
+| **T8.1+** | `tests/unit/test_html_landing_and_fallbacks.py` | 中等模块 + 五层 HTML 解析（2 跳零幻觉 AI 导航 + 论文仓库 README + HF 基准兜底） | 10–20 | **10** | `EP / BVA / DT / ST / EG` | Pass |
+| **T8.2** | `tests/integration/test_capacity_batch_engine.py` | 复杂状态机 + 80 GB 动态容量切批、溢出延后与分段规划防截断 | 7–20 | **8** | `EP / BVA / DT / ST / EG` | Pass |
+| **T8.3** | `tests/integration/test_web_pipeline_and_settings_ui.py` | UI 集成增量（80 GB 仪表盘 + 左侧滚动框 + 一键清空批次 + 断电恢复） | 4–10 | **4** | `EP / ST` | Pass |
+| **T8.5** | `tests/integration/test_business_audit_bugs.py` | 跨层端到端业务审计回归（专抓 Mock 单测漏过的 8 项真实业务 Bug） | 7–15 | **7** | `EP / DT / ST / EG` | Pass |
+| **合计** | **Phase 0 ~ Phase 8（32 模块 · 含业务审计加固）** | — | — | **634** | **全 5 类技术覆盖** | **100% Pass** |
 
 ---
 
@@ -248,3 +250,8 @@
 | T8.2 | `TC-T82-DT-001` | 1 | `DT` | 信息矛盾 | 同批次混入单份超上限（`2000B > 1000B`）、PhysioNet 受限站与正常项 `200B` | 前两项免重试直接记入 `FAILURE_LOGS`（杜绝无限延后死循环），正常项照常推送成功 | 通过 | Pass | 无缺陷 |
 | T8.2 | `TC-T82-EG-ST-001/EP-004` | 2 | `EG/ST/EP` | 异常/超时/API | 模拟范围：`FakeStorageAdapter` 模拟整批推送 1 份持续失败 + 1 份瞬时超时后恢复，不涉真实网盘；`POST /api/batches/trigger` 与 `GET /api/batches` 返回 80 GiB 上限及全量可下载队 | 失败项隔离记账不丢失成功项，瞬时超时重试恢复；API 自动选全部 6 份带链项 | 2/2 通过 | Pass | 同步在 `pc_app/db.py` `init_db()` 补齐旧 SQLite 自动 `ALTER TABLE` 补列迁移，确保历史 `mirror.db` 零数据损失升级 |
 | T8.3 | `TC-T83-EP-001/002` | 2 | `EP` | UI 集成 | `GET /api/pipeline/state`、`/pipeline`、`/`、`/api/settings` 与 `/settings` 渲染 80.00 GB 暂存容量仪表盘、`probe_capacity` 拓扑节点与 `ts_builder` 解释器路径 | 2/2 前端页面与轮询 API 字段 100% 对齐 v2.0 规范 | 2/2 通过 | Pass | Red 期因缺 `staging_used_bytes`/`max_batch_bytes`/`builder_python` 失败，实现后全绿 |
+| T8.3 | `TC-T83-EP-003/ST-001` | 2 | `EP/ST` | UI/断电恢复 | 左侧 15+ 批次项固定高度可滚动（`.batch-items-scroll`）与未运行项显示 `待执行`；`clear_batch_history=True` 彻底清列表并复原失孤失败项；服务重启自动将断电遗留 `running` 转为 `paused_cleanup` | 2/2 侧边栏不撑变形、一键清空即刻消失、断电重启零 503 死锁 | 2/2 通过 | Pass | 修复了 `clear-stale` 仅删 `planning` 批次以及意外断电锁死 `/api/staging/cleanup` 的真实问题 |
+| T8.1+ | `TC-HTML-EP-001~004` | 4 | `EP` | 正常输入 | `datahugger` 不支持 UCI DOI 自动回退 `httpx` + UCI 解析；UCI JS 空壳走官方 `/api/dataset?id=`；无后缀语义按钮经 `HEAD` + `Content-Disposition` 识别文件名；NOAA 目录页经独立 AI 2 跳跟进下载 `.tar.gz` | 4/4 全链路解析并校验通过，AI 严格零历史（`len(messages)==2`） | 4/4 通过 | Pass | 补全 `HtmlLinkSelection` 白名单约束与响应头文件名推导，实测修复 UCI `10.24432/C58C86` 漏过回退的问题 |
+| T8.1+ | `TC-HTML-EG-001/BVA-001` | 2 | `EG/BVA` | 异常/边界 | AI 编造页面白名单之外的 URL 被代码 100% 拦截；套娃互指 HTML 严格止步 2 跳并防环 | 零幻觉请求、绝不死循环 | 2/2 通过 | Pass | 无缺陷 |
+| T8.1+ | `TC-HTML-EP-005/006/DT-001/ST-001` | 4 | `EP/DT/ST` | 论文/HF 兜底与超时 | 原 HTML 失败自动拉取关联论文 `repo_url` 原始 `README.md` 提链下载；HF 公开基准库目录树精准归一化文件名匹配（无关名零误下）；模拟 `respx`/LLM 超时优雅降级 | 4/4 精准命中或安全拒绝，绝不张冠李戴 | 4/4 通过 | Pass | 无缺陷 |
+| T8.5 | `AUDIT-BUG-001~008` | 7 | `EP/DT/ST/EG` | 跨层业务审计 | ① 详情页「重下」真正排队执行批次；② 详情页编辑弹窗暴露 `access_url`/`acquisition_type`；③ `from-url` API 与网页 `run_immediately` 真实调度；④ 活跃批次 409 并发互斥锁；⑤ 实验室流式下载禁止 `read_bytes()` 防 GB 级 OOM；⑥ `/intake`、`/settings`、`/pipeline` 静默按钮与旧 `/5` 文案修复；⑦ `PUT` 拒绝清空 `direct_download` URL | 7/7 审计用例先全红再全绿，101/101 关联回归零回归 | 7/7 通过 | Pass | 8 项均为真实端到端业务漏测缺陷，已逐一补全修复并固化为长期防回归审计用例 |

@@ -76,7 +76,10 @@ class BatchTaskPlanItem(BaseModel):
     source_url: str = Field(..., min_length=8)
     download_tool: DownloadTool
     expected_extensions: list[str] = Field(
-        default_factory=lambda: [".csv", ".npz", ".npy", ".parquet", ".zip", ".tar.gz", ".ts", ".h5"]
+        default_factory=lambda: [
+            ".csv", ".tsv", ".npz", ".npy", ".parquet", ".zip", ".tar.gz", ".tgz", ".gz",
+            ".ts", ".h5", ".hdf5", ".xlsx", ".xls", ".json", ".txt", ".dat", ".arff", ".mat", ".7z",
+        ]
     )
     target_mirror_dir: str = Field(..., pattern=r"^/ts_dataset_mirror/datasets/[a-z0-9_-]+/$")
     plan_rationale: str = Field(..., max_length=256)
@@ -92,6 +95,12 @@ class BuildCommandPlan(BaseModel):
     commands: list[str] = Field(..., min_length=1, max_length=5)
     expected_output_relpath: str
     requires_network: bool = Field(default=True)
+
+
+class HtmlLinkSelection(BaseModel):
+    selected_url: str = Field(default="", max_length=1024)
+    action: Literal["download_file", "follow_page", "none"]
+    rationale: str = Field(default="", max_length=256)
 
 
 class DatasetEnrichment(BaseModel):

@@ -151,6 +151,34 @@ def test_tc_t81_ep_002_direct_download_datahugger_tool_fetches_academic_repo(tmp
 
 
 @respx.mock
+def test_tc_t81_ep_008_zenodo_doi_downloads_via_official_api_directly(tmp_path: Path) -> None:
+    """TC-T81-EP-008 [EP/Zenodo DOI] https://doi.org/10.5281/zenodo.<id> 直接走 Zenodo 官方 API 流式下载。"""
+    zip_bytes = _make_zip_bytes()
+    respx.get("https://zenodo.org/api/records/20456375").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "files": [
+                    {
+                        "key": "cybench.zip",
+                        "size": len(zip_bytes),
+                        "links": {"self": "https://zenodo.org/api/records/20456375/files/cybench.zip/content"},
+                    }
+                ]
+            },
+        )
+    )
+    respx.get("https://zenodo.org/api/records/20456375/files/cybench.zip/content").mock(
+        return_value=httpx.Response(200, content=zip_bytes, headers={"content-type": "application/zip"})
+    )
+
+    item = _plan(slug="cy-bench", source_url="https://doi.org/10.5281/zenodo.20456375", download_tool="datahugger")
+    art = execute_direct_download(item, tmp_path, PROXY, retry_wait_seconds=0.0)
+    assert art.local_path.name == "cybench.zip"
+    assert verify_checkpoint(art, [".csv", ".zip"]).passed is True
+
+
+@respx.mock
 def test_tc_t81_ep_003_uci_html_landing_page_auto_resolves_static_zip(tmp_path: Path) -> None:
     """TC-T81-EP-003 [EP/正常输入] UCI 落地页返回 HTML 时自动二跳提取 /static/public/<id>/*.zip 真实压缩包。"""
     zip_bytes = _make_zip_bytes()

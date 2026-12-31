@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Body, File, Form, Query, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Body, File, Form, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from markdown_it import MarkdownIt
@@ -26,6 +26,7 @@ from pc_app.pipeline.dedup import filter_and_register_candidates
 from pc_app.pipeline.doc_sync import render_local_docs
 from pc_app.pipeline.paper_fetcher import PaperMetaDTO
 from pc_app.pipeline.pdf_processor import InvalidPdfError, extract_sections, verify_pdf_file
+from pc_app.routes.batches import enqueue_single_dataset_batch
 from pc_app.routes.datasets import (
     _find_duplicate_dataset,
     _insert_aliases,
@@ -379,10 +380,12 @@ async def intake_pdf_partial(
 @router.post("/partials/intake/from-url", response_class=HTMLResponse)
 def intake_from_url_partial(
     request: Request,
+    background_tasks: BackgroundTasks,
     name: str = Form(default=""),
     source_url: str = Form(default=""),
     acquisition_type: str = Form(default="direct_download"),
     aliases: str = Form(default=""),
+    run_immediately: str = Form(default=""),
 ) -> HTMLResponse:
     clean_name = name.strip()
     clean_url = source_url.strip()
@@ -396,6 +399,8 @@ def intake_from_url_partial(
 
     alias_list = [a.strip() for a in aliases.split(",") if a.strip()]
     norm_name = normalize_name(clean_name)
+    batch_id: str | None = None
+    want_now = run_immediately.strip().lower() in ("true", "1", "on", "yes")
     with Session(request.app.state.engine) as session:
         dup = _find_duplicate_dataset(session, clean_name, alias_list)
         if dup is not None:
@@ -424,13 +429,16 @@ def intake_from_url_partial(
         session.commit()
         session.refresh(ds)
         render_local_docs(session, request.app.state.workspace_dir / "docs")
+        if want_now:
+            batch_id = enqueue_single_dataset_batch(session, background_tasks, request, ds.dataset_id)
         dto = build_dataset_dto(session, ds)
 
+    extra = f"，已立即启动单点批次 {batch_id}" if batch_id else ("（暂存非空或已有运行中批次，已入待下载队列）" if want_now else "")
     return _render_intake_preview(
         request,
         preview_items=[{"name": dto.name, "action": "inserted", "slug": dto.slug, "note": acquisition_type}],
         json_preview=json.dumps(dto.model_dump(), ensure_ascii=False, indent=2),
-        notice=f"已通过代码判重并登记数据集 '{dto.name}'（分支：{acquisition_type}）。",
+        notice=f"已通过代码判重并登记数据集 '{dto.name}'（分支：{acquisition_type}）{extra}。",
     )
 
 
@@ -519,6 +527,7 @@ def pipeline_page(request: Request) -> HTMLResponse:
                         "branch_type": it.branch_type,
                         "checkpoint_ok": it.checkpoint_ok,
                         "retry_count": it.retry_count,
+                        "executed_at": it.executed_at,
                     }
                 )
             if rows:
@@ -565,6 +574,7 @@ def pipeline_page(request: Request) -> HTMLResponse:
 class ClearStalePipelineRequest(BaseModel):
     clear_fetched_papers: bool = False
     reset_cursors: bool = True
+    clear_batch_history: bool = False
 
 
 @router.get("/api/pipeline/state")
@@ -604,17 +614,34 @@ def clear_stale_pipeline(
 ) -> dict[str, Any]:
     clear_papers = bool(payload.clear_fetched_papers) if payload is not None else False
     reset_cursors = bool(payload.reset_cursors) if payload is not None else True
+    clear_history = bool(payload.clear_batch_history) if payload is not None else False
     removed_batches = 0
     cleared_papers = 0
     reset_cursor_count = 0
+    restored_failed_datasets = 0
 
     with Session(request.app.state.engine) as session:
-        stale_batches = list(session.exec(select(BatchJob).where(BatchJob.status == "planning")).all())
-        for job in stale_batches:
+        if clear_history:
+            target_batches = list(session.exec(select(BatchJob)).all())
+        else:
+            target_batches = list(session.exec(select(BatchJob).where(BatchJob.status == "planning")).all())
+        for job in target_batches:
             for item in session.exec(select(BatchItem).where(BatchItem.batch_id == job.batch_id)).all():
+                for fl in session.exec(select(FailureLog).where(FailureLog.item_id == item.item_id)).all():
+                    session.delete(fl)
                 session.delete(item)
             session.delete(job)
             removed_batches += 1
+
+        if removed_batches > 0:
+            session.flush()
+            remaining_failed_ds_ids = {
+                fl.dataset_id for fl in session.exec(select(FailureLog).where(FailureLog.resolved == False)).all()  # noqa: E712
+            }
+            for ds in session.exec(select(Dataset).where(Dataset.status == "failed")).all():
+                if ds.dataset_id not in remaining_failed_ds_ids:
+                    ds.status = "pending"
+                    restored_failed_datasets += 1
 
         if clear_papers:
             fetched_rows = list(
@@ -630,8 +657,10 @@ def clear_stale_pipeline(
                     cur_row.last_cursor = None
                     reset_cursor_count += 1
 
-        if removed_batches or cleared_papers or reset_cursor_count:
+        if removed_batches or cleared_papers or reset_cursor_count or restored_failed_datasets:
             session.commit()
+            if restored_failed_datasets or removed_batches:
+                render_local_docs(session, request.app.state.workspace_dir / "docs")
 
     logs = getattr(request.app.state, "pipeline_logs", None)
     if logs is not None:
@@ -647,6 +676,7 @@ def clear_stale_pipeline(
         "removed_batches": removed_batches,
         "cleared_papers": cleared_papers,
         "reset_cursors": reset_cursor_count,
+        "restored_failed_datasets": restored_failed_datasets,
         "logs_cleared": True,
     }
 

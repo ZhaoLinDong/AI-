@@ -12,9 +12,9 @@ import urllib.request
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import Engine
-from sqlmodel import Session
+from sqlmodel import Session, select
 
-from pc_app.db import create_db_engine, init_db
+from pc_app.db import BatchJob, create_db_engine, init_db
 from pc_app.pipeline.ai_extractor import AIProviderFactory
 from pc_app.pipeline.enricher import enrich_pending_datasets
 from pc_app.routes.batches import router as batches_router
@@ -82,6 +82,14 @@ def create_pc_app(
         db_path = resolved_ws / "db" / "mirror.db"
         engine = create_db_engine(f"sqlite:///{db_path}")
         init_db(engine)
+
+    # 意外断电/进程中断重启恢复：将孤儿 running 批次自动转为 paused_cleanup，避免死锁暂存清理按钮
+    with Session(engine) as session:
+        orphans = list(session.exec(select(BatchJob).where(BatchJob.status == "running")).all())
+        if orphans:
+            for oj in orphans:
+                oj.status = "paused_cleanup"
+            session.commit()
 
     resolved_proxy = proxy_cfg
     if resolved_proxy is None:

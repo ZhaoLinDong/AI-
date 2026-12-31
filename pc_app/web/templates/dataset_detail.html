@@ -47,7 +47,7 @@
           {% endif %}
           <button type="button" class="btn-solid btn-solid--secondary" onclick="document.getElementById('edit-dataset-modal').showModal()">编辑</button>
           <button type="button" class="btn-solid btn-solid--positive"
-            onclick="tsPostJson('/api/datasets/{{ ds.dataset_id }}/redownload', {}, d => '已重置为待下载并加入队列（批次 ' + (d.batch_id || '待触发') + '）')">重下</button>
+            onclick="tsPostJson('/api/datasets/{{ ds.dataset_id }}/redownload', {}, d => d.batch_id ? '已启动重下批次 ' + d.batch_id + '，可前往流水线查看实时日志' : '已重置为待下载队列（请先清空暂存或补全下载链接）')">重下</button>
           <button type="button" class="btn-solid btn-solid--danger" onclick="document.getElementById('delete-dataset-modal').showModal()">删除</button>
         </div>
       </div>
@@ -136,19 +136,37 @@
     <div class="modal-box ts-card" style="max-width:560px;background:#252930;border:1px solid #454D5C;">
       <h3 style="margin:0 0 14px;font-size:16px;font-weight:700;">编辑数据集信息 · {{ ds.name }}</h3>
       <form id="edit-dataset-form" style="display:flex;flex-direction:column;gap:12px;"
-        onsubmit="event.preventDefault(); fetch('/api/datasets/{{ ds.dataset_id }}', {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({name: this.name.value, domain: this.domain.value, summary: this.summary.value})}).then(r => { if (r.ok) location.reload(); else r.json().then(e => alert(e.detail || '更新失败')); });">
+        onsubmit="event.preventDefault(); fetch('/api/datasets/{{ ds.dataset_id }}', {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({name: this.name.value, acquisition_type: this.acquisition_type.value, access_url: this.access_url.value, access_method: this.access_method.value, domain: this.domain.value, summary: this.summary.value})}).then(r => { if (r.ok) location.reload(); else r.json().then(e => tsToast(e.detail || '更新失败', 'err')); });">
         <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
           <span>数据集名称</span>
           <input name="name" value="{{ ds.name }}" class="ts-input" required />
         </label>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+            <span>获取分支</span>
+            <select name="acquisition_type" class="ts-select">
+              <option value="direct_download" {% if ds.acquisition_type == "direct_download" %}selected{% endif %}>直接下载 (direct_download)</option>
+              <option value="code_build" {% if ds.acquisition_type == "code_build" %}selected{% endif %}>代码构建 (code_build)</option>
+              <option value="manual_or_unknown" {% if ds.acquisition_type == "manual_or_unknown" %}selected{% endif %}>人工/未知 (manual_or_unknown)</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+            <span>所属领域</span>
+            <select name="domain" class="ts-select">
+              <option value="待补全" {% if ds.domain == "待补全" %}selected{% endif %}>待补全</option>
+              {% for d in domains %}
+              <option value="{{ d }}" {% if ds.domain == d %}selected{% endif %}>{{ d }}</option>
+              {% endfor %}
+            </select>
+          </label>
+        </div>
         <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
-          <span>所属领域</span>
-          <select name="domain" class="ts-select">
-            <option value="待补全" {% if ds.domain == "待补全" %}selected{% endif %}>待补全</option>
-            {% for d in domains %}
-            <option value="{{ d }}" {% if ds.domain == d %}selected{% endif %}>{{ d }}</option>
-            {% endfor %}
-          </select>
+          <span>原始下载链接 / Git 仓库（支持补全或更换镜像链）</span>
+          <input name="access_url" value="{{ ds.access_url }}" placeholder="https://..." class="ts-input" />
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
+          <span>获取方式说明</span>
+          <input name="access_method" value="{{ ds.access_method }}" class="ts-input" required />
         </label>
         <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;">
           <span>数据集简介（支持 Markdown）</span>

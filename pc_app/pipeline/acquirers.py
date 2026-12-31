@@ -25,16 +25,52 @@ from tenacity import Retrying, retry_if_exception_type, stop_after_attempt, wait
 
 from pc_app.pipeline.ai_extractor import StructuredAIClient
 from shared.config import DEFAULT_BUILDER_PYTHON, HttpClientFactory, ProxyConfig
-from shared.schemas import BatchTaskPlanItem, BuildCommandPlan
+from shared.normalizer import normalize_name
+from shared.schemas import BatchTaskPlanItem, BuildCommandPlan, HtmlLinkSelection
 
 _HTML_PREFIXES = (b"<!doctype html", b"<html", b"<head", b"<body")
-_DATA_EXTENSIONS = (".zip", ".tar.gz", ".tgz", ".csv", ".parquet", ".npz", ".npy", ".h5", ".hdf5", ".xlsx", ".gz", ".7z", ".ts")
+_DATA_EXTENSIONS = (
+    ".zip", ".tar.gz", ".tgz", ".csv", ".tsv", ".parquet", ".npz", ".npy",
+    ".h5", ".hdf5", ".xlsx", ".xls", ".gz", ".7z", ".ts", ".json", ".txt",
+    ".dat", ".arff", ".mat", ".bz2", ".xz",
+)
+_NOISE_FILENAMES = frozenset(
+    {"robots.txt", "license.txt", "humans.txt", "manifest.json", "package.json", "composer.json", "tsconfig.json"}
+)
+DEFAULT_HF_BENCHMARK_REPOS: tuple[str, ...] = (
+    "thuml/Time-Series-Library",
+    "autogluon/chronos_datasets",
+    "Salesforce/lotsa_data",
+)
+_BENCHMARK_NORM_ALIASES: dict[str, tuple[str, ...]] = {
+    "ili": ("ili", "nationalillness", "illness"),
+    "exchangerate": ("exchangerate", "exchange"),
+    "electricity": ("electricity", "electricityconsumption", "ecl"),
+    "electricityconsumptiondataset": ("electricity", "electricityconsumption", "ecl"),
+    "traffic": ("traffic",),
+    "weather": ("weather",),
+    "etth1": ("etth1",),
+    "etth2": ("etth2",),
+    "ettm1": ("ettm1",),
+    "ettm2": ("ettm2",),
+    "solar": ("solar", "solarenergy", "solaral"),
+}
 _RESTRICTED_DOMAINS: dict[str, str] = {
     "physionet.org": "该链接为受限实名医学库（PhysioNet），需实名认证并签协议登录后人工获取，无法匿名自动下载",
     "kaggle.com": "该链接为 Kaggle 平台受限数据集，需登录账号或配置 Kaggle API Token 后人工获取，无法匿名自动下载",
 }
-_ZENODO_RECORD_RE = re.compile(r"zenodo\.org/records?/(\d+)", re.IGNORECASE)
+_ZENODO_RECORD_RE = re.compile(r"(?:zenodo\.org/records?/|10\.5281/zenodo\.)(\d+)", re.IGNORECASE)
+_UCI_DATASET_ID_RE = re.compile(r"archive\.ics\.uci\.edu/dataset/(\d+)", re.IGNORECASE)
 _UCI_ZIP_RE = re.compile(r"/static/public/\d+/[^\s\"'<>]+\.zip", re.IGNORECASE)
+_GITHUB_REPO_RE = re.compile(r"https?://(?:www\.)?github\.com/([^/\s]+)/([^/\s#?]+)", re.IGNORECASE)
+_CONTENT_DISP_FILENAME_RE = re.compile(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', re.IGNORECASE)
+_SEMANTIC_DL_KEYWORDS = ("download", "export", "csv", "zip", "dataset", "archive", "data", "tar", "xlsx", "xls")
+_HTML_NAV_SYSTEM_PROMPT = """你是科研数据集网页导航专家。
+请仅从用户提供的真实候选链接清单（candidates）中，选出最可能指向目标时间序列数据集文件下载或数据子目录的 1 条链接，严格按 HtmlLinkSelection JSON Schema 返回。
+硬性规则：
+1. selected_url 必须原样逐字来自 candidates 列表，严禁修改或编造任何未出现的 URL；
+2. 若候选指向直接文件下载接口，设 action="download_file"；若指向年份目录/下载子页，设 action="follow_page"；
+3. 若页面只是无关介绍、登录墙或交互仪表盘且无下载入口，设 action="none" 且 selected_url=""。"""
 _README_GDRIVE_RE = re.compile(r"https?://drive\.google\.com/(?:drive/folders/|file/d/|uc\?)[^\s\"'<>)\]]+", re.IGNORECASE)
 _README_HF_RE = re.compile(r"https?://huggingface\.co/datasets/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", re.IGNORECASE)
 _README_ZENODO_RE = re.compile(r"https?://zenodo\.org/records?/\d+", re.IGNORECASE)
@@ -236,20 +272,275 @@ def _default_datahugger_download(
             os.environ["HTTPS_PROXY"] = old_https
 
 
-def _resolve_html_download_link(html_text: str, final_url: str) -> str | None:
+def _infer_filename_from_response(
+    url: str,
+    slug: str,
+    content_disposition: str = "",
+    content_type: str = "",
+    download_tool: str = "httpx",
+) -> str:
+    if content_disposition:
+        m = _CONTENT_DISP_FILENAME_RE.search(content_disposition)
+        if m:
+            raw_name = Path(m.group(1).strip().strip('"').strip("'")).name
+            if raw_name and "." in raw_name:
+                return raw_name
+    parsed = urlparse(url)
+    candidate = Path(parsed.path).name
+    if candidate and "." in candidate:
+        ext = candidate.rsplit(".", 1)[-1]
+        if ext and not ext.isdigit() and ext.lower() not in ("htm", "html", "php", "asp", "aspx", "jsp"):
+            return candidate
+    ct = content_type.lower()
+    if "zip" in ct:
+        return f"{slug}.zip"
+    if "gzip" in ct or "x-tar" in ct:
+        return f"{slug}.tar.gz"
+    if "spreadsheetml" in ct:
+        return f"{slug}.xlsx"
+    if "ms-excel" in ct:
+        return f"{slug}.xls"
+    if "json" in ct:
+        return f"{slug}.json"
+    if "csv" in ct:
+        return f"{slug}.csv"
+    return _infer_filename_from_url(url, slug, download_tool)
+
+
+def _resolve_uci_api_download_url(final_url: str, client: httpx.Client | None) -> str | None:
+    if client is None:
+        return None
+    m = _UCI_DATASET_ID_RE.search(final_url)
+    if not m:
+        return None
+    uci_id = m.group(1)
+    try:
+        resp = client.get("https://archive.ics.uci.edu/api/dataset", params={"id": uci_id}, timeout=10.0)
+        if resp.status_code != 200:
+            return None
+        payload = resp.json()
+        data_url = (payload.get("data") or {}).get("data_url") if isinstance(payload, dict) else None
+        if isinstance(data_url, str) and data_url.strip().startswith(("http://", "https://")):
+            return data_url.strip()
+    except Exception:
+        return None
+    return None
+
+
+def _is_non_html_download_head(resp: httpx.Response) -> bool:
+    if resp.status_code >= 400:
+        return False
+    disp = (resp.headers.get("content-disposition") or "").lower()
+    if "attachment" in disp:
+        return True
+    ctype = (resp.headers.get("content-type") or "").lower()
+    if not ctype or "text/html" in ctype or "image/" in ctype or "text/css" in ctype or "javascript" in ctype:
+        return False
+    return any(
+        tok in ctype
+        for tok in ("zip", "gzip", "tar", "csv", "octet-stream", "excel", "spreadsheet", "parquet", "json", "text/plain")
+    )
+
+
+def _resolve_html_download_link(
+    html_text: str,
+    final_url: str,
+    client: httpx.Client | None = None,
+) -> str | None:
     uci_match = _UCI_ZIP_RE.search(html_text)
     if uci_match:
         return urljoin(final_url, uci_match.group(0))
 
+    uci_api_url = _resolve_uci_api_download_url(final_url, client)
+    if uci_api_url:
+        return uci_api_url
+
     soup = BeautifulSoup(html_text, "lxml")
+    semantic_candidates: list[str] = []
+    seen_semantic: set[str] = set()
+
     for anchor in soup.find_all("a", href=True):
         href = str(anchor["href"]).strip()
         if not href or href.startswith(("#", "javascript:", "mailto:")):
             continue
         abs_url = urljoin(final_url, href)
         path_low = urlparse(abs_url).path.lower()
+        fname = Path(path_low).name
+        if fname in _NOISE_FILENAMES:
+            continue
         if any(path_low.endswith(ext) for ext in _DATA_EXTENSIONS):
             return abs_url
+
+        if client is not None and abs_url not in seen_semantic:
+            text_low = anchor.get_text(" ", strip=True).lower()
+            has_dl_attr = anchor.has_attr("download")
+            url_low = abs_url.lower()
+            if (
+                has_dl_attr
+                or any(k in url_low for k in ("/download", "download=", "export", "format=csv", "format=zip"))
+                or any(k in text_low for k in ("download data", "download csv", "download zip", "download dataset", "export csv"))
+            ):
+                seen_semantic.add(abs_url)
+                semantic_candidates.append(abs_url)
+
+    if client is not None:
+        for cand_url in semantic_candidates[:3]:
+            try:
+                head_resp = client.head(cand_url, timeout=6.0)
+                if _is_non_html_download_head(head_resp):
+                    return str(head_resp.url)
+            except Exception:
+                continue
+
+    return None
+
+
+def _extract_html_link_candidates(html_text: str, page_url: str, *, limit: int = 40) -> list[dict[str, str]]:
+    soup = BeautifulSoup(html_text, "lxml")
+    scored: list[tuple[int, str, str]] = []
+    seen: set[str] = set()
+    for anchor in soup.find_all("a", href=True):
+        href = str(anchor["href"]).strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        abs_url = urljoin(page_url, href)
+        if not abs_url.startswith(("http://", "https://")) or abs_url in seen:
+            continue
+        if _check_restricted_source(abs_url):
+            continue
+        seen.add(abs_url)
+        label = anchor.get_text(" ", strip=True)[:60]
+        combined = f"{abs_url.lower()} {label.lower()}"
+        score = 0
+        if any(k in combined for k in _SEMANTIC_DL_KEYWORDS):
+            score += 3
+        if re.search(r"20[12]\d", combined):
+            score += 2
+        if any(bad in combined for bad in ("privacy", "terms", "login", "signin", "signup", "twitter", "facebook", "linkedin")):
+            score -= 4
+        scored.append((score, abs_url, label))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [{"url": url, "text": label} for _, url, label in scored[:limit]]
+
+
+def _ai_select_html_link(
+    html_text: str,
+    page_url: str,
+    plan_item: BatchTaskPlanItem,
+    ai_client: StructuredAIClient,
+) -> HtmlLinkSelection | None:
+    candidates = _extract_html_link_candidates(html_text, page_url, limit=40)
+    if not candidates:
+        return None
+    valid_urls = {c["url"] for c in candidates}
+    import json as _json
+
+    user_msg = _json.dumps(
+        {
+            "target_dataset_slug": plan_item.slug,
+            "current_page_url": page_url,
+            "candidates": candidates,
+        },
+        ensure_ascii=False,
+    )
+    try:
+        sel = ai_client.create(
+            response_model=HtmlLinkSelection,
+            messages=[
+                {"role": "system", "content": _HTML_NAV_SYSTEM_PROMPT},
+                {"role": "user", "content": user_msg},
+            ],
+            max_retries=1,
+            temperature=0.0,
+        )
+    except Exception:
+        return None
+
+    chosen = sel.selected_url.strip()
+    if sel.action == "none" or not chosen or chosen not in valid_urls:
+        return None
+    return sel
+
+
+def _extract_readme_data_link_from_text(readme_text: str) -> tuple[str, str] | None:
+    if not readme_text:
+        return None
+    for tool, pattern in (
+        ("datahugger", _README_ZENODO_RE),
+        ("huggingface_hub", _README_HF_RE),
+        ("gdown", _README_GDRIVE_RE),
+        ("httpx", _README_DIRECT_FILE_RE),
+    ):
+        match = pattern.search(readme_text)
+        if match:
+            found_url = match.group(0).rstrip(".,);]")
+            if "shields.io" in found_url.lower():
+                continue
+            return tool, found_url
+    return None
+
+
+def _fetch_repo_readme_data_link(repo_url: str, client: httpx.Client) -> tuple[str, str] | None:
+    m = _GITHUB_REPO_RE.search(repo_url.strip())
+    if not m:
+        return None
+    owner = m.group(1)
+    repo = m.group(2).removesuffix(".git")
+    for branch in ("HEAD", "main", "master"):
+        raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/README.md"
+        try:
+            resp = client.get(raw_url, timeout=10.0)
+            if resp.status_code == 200 and resp.text:
+                link = _extract_readme_data_link_from_text(resp.text[:24000])
+                if link is not None:
+                    return link
+                break
+        except Exception:
+            continue
+    return None
+
+
+def _resolve_hf_benchmark_file(
+    plan_item: BatchTaskPlanItem,
+    client: httpx.Client,
+    hf_benchmark_repos: list[str],
+) -> tuple[str, str] | None:
+    norm_slug = normalize_name(plan_item.slug)
+    if not norm_slug:
+        return None
+    accepted_norms = set(_BENCHMARK_NORM_ALIASES.get(norm_slug, (norm_slug,)))
+    accepted_norms.add(norm_slug)
+
+    for repo_id in hf_benchmark_repos:
+        tree_url = f"https://huggingface.co/api/datasets/{repo_id}/tree/main"
+        try:
+            resp = client.get(tree_url, params={"recursive": "true"}, timeout=12.0)
+            if resp.status_code != 200:
+                continue
+            entries = resp.json()
+            if not isinstance(entries, list):
+                continue
+        except Exception:
+            continue
+
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("type") != "file":
+                continue
+            rel_path = str(entry.get("path") or "").strip("/")
+            if not rel_path:
+                continue
+            low_path = rel_path.lower()
+            if not any(low_path.endswith(ext) for ext in _DATA_EXTENSIONS):
+                continue
+            stem = Path(rel_path).name
+            for suffix in (".tar.gz", ".csv", ".zip", ".parquet", ".npz", ".npy", ".ts", ".h5", ".xlsx", ".gz"):
+                if stem.lower().endswith(suffix):
+                    stem = stem[: -len(suffix)]
+                    break
+            if normalize_name(stem) in accepted_norms:
+                dl_url = f"https://huggingface.co/datasets/{repo_id}/resolve/main/{rel_path}"
+                return dl_url, Path(rel_path).name
     return None
 
 
@@ -260,7 +551,7 @@ def _stream_http_file(
     *,
     max_bytes: int | None,
     retry_wait_seconds: float,
-) -> tuple[str, str]:
+) -> tuple[str, str, str]:
     retrying = Retrying(
         stop=stop_after_attempt(3),
         wait=wait_fixed(retry_wait_seconds),
@@ -269,6 +560,7 @@ def _stream_http_file(
     )
     final_url = url
     content_type = ""
+    content_disposition = ""
     for attempt in retrying:
         with attempt:
             with client.stream("GET", url) as resp:
@@ -281,6 +573,7 @@ def _stream_http_file(
                 if final_restricted:
                     raise RestrictedSourceError(final_restricted)
                 content_type = (resp.headers.get("content-type") or "").lower()
+                content_disposition = resp.headers.get("content-disposition") or ""
                 clen = resp.headers.get("content-length")
                 if max_bytes is not None and clen and clen.isdigit() and int(clen) > max_bytes:
                     raise CapacityOverflowError(f"目标文件体积 {int(clen)} B 超过当前批次容量上限 {max_bytes} B")
@@ -291,7 +584,7 @@ def _stream_http_file(
                         if max_bytes is not None and received > max_bytes:
                             raise CapacityOverflowError(f"流式下载体积已超过当前批次容量上限（80 GB 门控，限制 {max_bytes} B）")
                         fh.write(chunk)
-    return final_url, content_type
+    return final_url, content_type, content_disposition
 
 
 def _extract_hf_repo_id(url: str) -> str:
@@ -327,6 +620,44 @@ def _default_hf_download(*, repo_id: str, local_dir: Path, proxy_url: str | None
             os.environ["HTTPS_PROXY"] = old_https
 
 
+def _download_zenodo_via_api(
+    record_id: str,
+    target_dir: Path,
+    proxy_cfg: ProxyConfig | None,
+    *,
+    max_bytes: int | None,
+    retry_wait_seconds: float,
+) -> Path | None:
+    client = HttpClientFactory.build_client("overseas", proxy_cfg=proxy_cfg)
+    part: Path | None = None
+    try:
+        resp = client.get(f"https://zenodo.org/api/records/{record_id}")
+        if resp.status_code != 200:
+            return None
+        files = [f for f in (resp.json().get("files") or []) if isinstance(f, dict)]
+        if not files:
+            return None
+        files.sort(key=lambda f: int(f.get("size") or 0), reverse=True)
+        picked = files[0]
+        file_url = (picked.get("links") or {}).get("self") or (picked.get("links") or {}).get("download")
+        key = Path(str(picked.get("key") or f"zenodo_{record_id}.zip")).name
+        if not file_url:
+            return None
+        dest = target_dir / key
+        part = target_dir / f"{key}.part"
+        _stream_http_file(client, str(file_url), part, max_bytes=max_bytes, retry_wait_seconds=retry_wait_seconds)
+        part.replace(dest)
+        return dest
+    except CapacityOverflowError:
+        raise
+    except Exception:
+        return None
+    finally:
+        client.close()
+        if part is not None and part.exists():
+            part.unlink()
+
+
 def execute_direct_download(
     plan_item: BatchTaskPlanItem,
     staging_dir: Path,
@@ -337,6 +668,9 @@ def execute_direct_download(
     gdown_fn: Callable[..., Any] | None = None,
     hf_download_fn: Callable[..., Path] | None = None,
     datahugger_fn: Callable[..., Path] | None = None,
+    ai_client: StructuredAIClient | None = None,
+    fallback_repo_urls: list[str] | None = None,
+    hf_benchmark_repos: list[str] | None = None,
 ) -> AcquireArtifact:
     restricted = _check_restricted_source(plan_item.source_url)
     if restricted:
@@ -345,27 +679,82 @@ def execute_direct_download(
     target_dir = staging_dir / plan_item.slug
     target_dir.mkdir(parents=True, exist_ok=True)
     proxy_url = proxy_cfg.url if proxy_cfg is not None else None
+    already_tried_datahugger = False
 
     if plan_item.download_tool == "datahugger":
+        if datahugger_fn is None:
+            zen_match = _ZENODO_RECORD_RE.search(plan_item.source_url)
+            if zen_match:
+                zen_out = _download_zenodo_via_api(
+                    zen_match.group(1),
+                    target_dir,
+                    proxy_cfg,
+                    max_bytes=max_bytes,
+                    retry_wait_seconds=retry_wait_seconds,
+                )
+                if zen_out is not None and zen_out.is_file():
+                    return AcquireArtifact(
+                        dataset_id=plan_item.dataset_id,
+                        slug=plan_item.slug,
+                        local_path=zen_out,
+                        tool_used="httpx",
+                        branch_type="direct_download",
+                    )
         runner = datahugger_fn or _default_datahugger_download
-        out_path = runner(
-            resource=plan_item.source_url,
-            output_dir=target_dir,
-            max_file_size=max_bytes,
-            proxy_url=proxy_url,
-        )
-        resolved_out = Path(out_path)
-        if not resolved_out.is_file():
-            raise AcquireError(f"datahugger 下载未产出有效文件: {plan_item.source_url}")
-        return AcquireArtifact(
-            dataset_id=plan_item.dataset_id,
-            slug=plan_item.slug,
-            local_path=resolved_out,
-            tool_used="datahugger",
-            branch_type="direct_download",
-        )
+        already_tried_datahugger = True
+        try:
+            out_path = runner(
+                resource=plan_item.source_url,
+                output_dir=target_dir,
+                max_file_size=max_bytes,
+                proxy_url=proxy_url,
+            )
+            resolved_out = Path(out_path)
+            if not resolved_out.is_file():
+                raise AcquireError(f"datahugger 下载未产出有效文件: {plan_item.source_url}")
+            return AcquireArtifact(
+                dataset_id=plan_item.dataset_id,
+                slug=plan_item.slug,
+                local_path=resolved_out,
+                tool_used="datahugger",
+                branch_type="direct_download",
+            )
+        except CapacityOverflowError:
+            raise
+        except Exception:
+            if datahugger_fn is not None:
+                raise
+            # 生产模式下 datahugger 不支持该协议（如 UCI DOI 10.24432/*）时，自动回退至 httpx + 落地页解析
 
     if plan_item.download_tool == "gdown":
+        if gdown_fn is None and "/drive/folders/" in plan_item.source_url.lower():
+            old_http = os.environ.get("HTTP_PROXY")
+            old_https = os.environ.get("HTTPS_PROXY")
+            try:
+                if proxy_url:
+                    os.environ["HTTP_PROXY"] = proxy_url
+                    os.environ["HTTPS_PROXY"] = proxy_url
+                gdown.download_folder(url=plan_item.source_url, output=str(target_dir), quiet=True)
+            finally:
+                if old_http is None:
+                    os.environ.pop("HTTP_PROXY", None)
+                else:
+                    os.environ["HTTP_PROXY"] = old_http
+                if old_https is None:
+                    os.environ.pop("HTTPS_PROXY", None)
+                else:
+                    os.environ["HTTPS_PROXY"] = old_https
+            files = [p for p in target_dir.rglob("*") if p.is_file() and not p.name.startswith(".")]
+            if not files:
+                raise AcquireError(f"gdown 文件夹下载未产出文件: {plan_item.source_url}")
+            files.sort(key=lambda p: p.stat().st_size, reverse=True)
+            return AcquireArtifact(
+                dataset_id=plan_item.dataset_id,
+                slug=plan_item.slug,
+                local_path=files[0],
+                tool_used="gdown",
+                branch_type="direct_download",
+            )
         dest = target_dir / _infer_filename(plan_item)
         runner = gdown_fn or (lambda *, url, output, proxy: gdown.download(url=url, output=output, proxy=proxy, quiet=True))
         result = runner(url=plan_item.source_url, output=str(dest), proxy=proxy_url)
@@ -391,44 +780,93 @@ def execute_direct_download(
             branch_type="direct_download",
         )
 
-    dest = target_dir / _infer_filename(plan_item)
-    part = target_dir / f"{dest.name}.part"
+    def _is_html_payload(part_path: Path, ctype: str) -> bool:
+        head = part_path.read_bytes()[:512].lstrip().lower() if part_path.is_file() else b""
+        return ("text/html" in ctype) or any(head.startswith(p) for p in _HTML_PREFIXES)
+
+    def _save_non_html(part_path: Path, resolved_url: str, ctype: str, cdisp: str) -> AcquireArtifact:
+        final_name = _infer_filename_from_response(resolved_url, plan_item.slug, cdisp, ctype, "httpx")
+        final_dest = target_dir / final_name
+        part_path.replace(final_dest)
+        return AcquireArtifact(
+            dataset_id=plan_item.dataset_id,
+            slug=plan_item.slug,
+            local_path=final_dest,
+            tool_used="httpx",
+            branch_type="direct_download",
+        )
+
+    part = target_dir / f"{_infer_filename(plan_item)}.part"
     client = HttpClientFactory.build_client("overseas", proxy_cfg=proxy_cfg)
     try:
-        final_url, content_type = _stream_http_file(
+        final_url, content_type, content_disp = _stream_http_file(
             client,
             plan_item.source_url,
             part,
             max_bytes=max_bytes,
             retry_wait_seconds=retry_wait_seconds,
         )
-        head = part.read_bytes()[:512].lstrip().lower() if part.is_file() else b""
-        is_html = ("text/html" in content_type) or any(head.startswith(p) for p in _HTML_PREFIXES)
-        if is_html:
-            html_text = part.read_text(encoding="utf-8", errors="ignore")
-            if part.exists():
-                part.unlink()
-            resolved_file_url = _resolve_html_download_link(html_text, final_url)
-            if resolved_file_url:
-                dest = target_dir / _infer_filename_from_url(resolved_file_url, plan_item.slug, "httpx")
-                part = target_dir / f"{dest.name}.part"
-                _stream_http_file(
+        if not _is_html_payload(part, content_type):
+            return _save_non_html(part, final_url, content_type, content_disp)
+
+        # HTML 落地页多级解析（静态直链/UCI API/语义下载按钮 → 最多 2 跳零幻觉 AI 导航）
+        cur_html = part.read_text(encoding="utf-8", errors="ignore")
+        cur_url = final_url
+        if part.exists():
+            part.unlink()
+        visited_urls: set[str] = {plan_item.source_url, cur_url}
+
+        for hop in range(3):
+            resolved_file_url = _resolve_html_download_link(cur_html, cur_url, client=client)
+            if resolved_file_url and resolved_file_url not in visited_urls:
+                visited_urls.add(resolved_file_url)
+                part = target_dir / f"{_infer_filename_from_url(resolved_file_url, plan_item.slug, 'httpx')}.part"
+                dl_url, dl_ct, dl_cd = _stream_http_file(
                     client,
                     resolved_file_url,
                     part,
                     max_bytes=max_bytes,
                     retry_wait_seconds=retry_wait_seconds,
                 )
-                part.replace(dest)
-                return AcquireArtifact(
-                    dataset_id=plan_item.dataset_id,
-                    slug=plan_item.slug,
-                    local_path=dest,
-                    tool_used="httpx",
-                    branch_type="direct_download",
-                )
+                if not _is_html_payload(part, dl_ct):
+                    return _save_non_html(part, dl_url, dl_ct, dl_cd)
+                if part.exists():
+                    part.unlink()
 
-            # 无直接数据链接时尝试交由 datahugger 解析学术仓库（Zenodo/Figshare/Dryad/Dataverse/OSF 等）
+            if hop >= 2 or ai_client is None:
+                break
+
+            selection = _ai_select_html_link(cur_html, cur_url, plan_item, ai_client)
+            if selection is None or selection.selected_url in visited_urls:
+                break
+            visited_urls.add(selection.selected_url)
+            part = target_dir / f"{_infer_filename_from_url(selection.selected_url, plan_item.slug, 'httpx')}.part"
+            try:
+                next_url, next_ct, next_cd = _stream_http_file(
+                    client,
+                    selection.selected_url,
+                    part,
+                    max_bytes=max_bytes,
+                    retry_wait_seconds=retry_wait_seconds,
+                )
+            except CapacityOverflowError:
+                raise
+            except Exception:
+                if part.exists():
+                    part.unlink()
+                break
+
+            if not _is_html_payload(part, next_ct):
+                return _save_non_html(part, next_url, next_ct, next_cd)
+            cur_html = part.read_text(encoding="utf-8", errors="ignore")
+            cur_url = next_url
+            visited_urls.add(cur_url)
+            if part.exists():
+                part.unlink()
+
+        # 兜底 1：交由 datahugger 解析学术仓库（Zenodo/Figshare/Dryad/Dataverse/OSF 等）
+        dh_err_text = ""
+        if not already_tried_datahugger:
             dh_runner = datahugger_fn or _default_datahugger_download
             try:
                 dh_out = Path(
@@ -448,17 +886,65 @@ def execute_direct_download(
                         branch_type="direct_download",
                     )
             except Exception as dh_exc:
-                raise AcquireError(f"链接返回 HTML 落地页且未解析到可下载数据集直链 ({final_url}): {dh_exc}") from dh_exc
-            raise AcquireError(f"链接返回 HTML 落地页且未解析到可下载数据集直链: {final_url}")
+                dh_err_text = str(dh_exc)
 
-        part.replace(dest)
-        return AcquireArtifact(
-            dataset_id=plan_item.dataset_id,
-            slug=plan_item.slug,
-            local_path=dest,
-            tool_used="httpx",
-            branch_type="direct_download",
-        )
+        # 兜底 2：关联论文的配套 GitHub 仓库 README 抓取预打包数据直链
+        for repo_url in fallback_repo_urls or []:
+            readme_hit = _fetch_repo_readme_data_link(repo_url, client)
+            if readme_hit is None:
+                continue
+            fb_tool, fb_url = readme_hit
+            fb_plan = plan_item.model_copy(
+                update={"source_url": fb_url, "download_tool": fb_tool, "branch_type": "direct_download"}
+            )
+            try:
+                return execute_direct_download(
+                    fb_plan,
+                    staging_dir,
+                    proxy_cfg,
+                    retry_wait_seconds=retry_wait_seconds,
+                    max_bytes=max_bytes,
+                    gdown_fn=gdown_fn,
+                    hf_download_fn=hf_download_fn,
+                    datahugger_fn=datahugger_fn,
+                )
+            except CapacityOverflowError:
+                raise
+            except Exception:
+                continue
+
+        # 兜底 3：公开时序预测基准库（HuggingFace Hub 动态目录树精确文件名匹配）
+        if hf_benchmark_repos:
+            hf_hit = _resolve_hf_benchmark_file(plan_item, client, list(hf_benchmark_repos))
+            if hf_hit is not None:
+                hf_url, hf_name = hf_hit
+                part = target_dir / f"{hf_name}.part"
+                try:
+                    dl_url, dl_ct, dl_cd = _stream_http_file(
+                        client,
+                        hf_url,
+                        part,
+                        max_bytes=max_bytes,
+                        retry_wait_seconds=retry_wait_seconds,
+                    )
+                    if not _is_html_payload(part, dl_ct):
+                        final_dest = target_dir / hf_name
+                        part.replace(final_dest)
+                        return AcquireArtifact(
+                            dataset_id=plan_item.dataset_id,
+                            slug=plan_item.slug,
+                            local_path=final_dest,
+                            tool_used="httpx",
+                            branch_type="direct_download",
+                        )
+                except CapacityOverflowError:
+                    raise
+                except Exception:
+                    if part.exists():
+                        part.unlink()
+
+        detail_suffix = f": {dh_err_text}" if dh_err_text else ""
+        raise AcquireError(f"链接返回 HTML 落地页且未解析到可下载数据集直链 ({final_url}){detail_suffix}")
     except httpx.TimeoutException as exc:
         raise AcquireTimeoutError(f"直接下载超时（重试 3 次失败）: {exc}") from exc
     except _RetryableHttpError as exc:
@@ -713,24 +1199,9 @@ def _extract_readme_data_link(repo_dir: Path) -> tuple[str, str] | None:
     for cand in ("README.md", "readme.md", "README.rst", "README.txt"):
         fp = repo_dir / cand
         if fp.is_file():
-            readme_text = fp.read_text(encoding="utf-8", errors="ignore")[:16000]
+            readme_text = fp.read_text(encoding="utf-8", errors="ignore")[:24000]
             break
-    if not readme_text:
-        return None
-
-    for tool, pattern in (
-        ("datahugger", _README_ZENODO_RE),
-        ("huggingface_hub", _README_HF_RE),
-        ("gdown", _README_GDRIVE_RE),
-        ("httpx", _README_DIRECT_FILE_RE),
-    ):
-        match = pattern.search(readme_text)
-        if match:
-            found_url = match.group(0).rstrip(".,);]")
-            if "shields.io" in found_url.lower():
-                continue
-            return tool, found_url
-    return None
+    return _extract_readme_data_link_from_text(readme_text)
 
 
 def execute_code_build(

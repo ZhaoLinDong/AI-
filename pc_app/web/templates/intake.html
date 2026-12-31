@@ -8,10 +8,11 @@
       <span style="font-weight:700;">代码确定性去重库规模</span>
       <span class="ts-pill ts-pill--ok">{{ canonical_count }} 主干</span>
       <span class="ts-pill">{{ alias_count }} 别名</span>
-      <span class="text-muted">待下载批次进度：{{ pending_count }} / 5</span>
+      <span class="text-muted">待下载队列：{{ pending_count }} 份（单批上限 80 GB）</span>
     </div>
     <div style="display:flex;gap:12px;">
-      <form hx-post="/api/papers/import" hx-encoding="multipart/form-data" hx-swap="none" style="display:inline-flex;align-items:center;gap:8px;">
+      <form style="display:inline-flex;align-items:center;gap:8px;"
+        onsubmit="event.preventDefault(); var fd=new FormData(this); tsToast('正在导入文献...', 'info'); fetch('/api/papers/import', {method:'POST', body:fd}).then(r=>r.json().then(d=>{ if(!r.ok){ tsToast(d.detail||'导入失败','err'); } else { tsToast('导入完成：解析 '+d.total_parsed+' 篇，新增 '+d.inserted_new+' 篇，跳过重复 '+d.skipped_duplicate+' 篇','ok'); } })).catch(e=>tsToast('导入异常：'+e,'err')); this.reset();">
         <label class="btn-solid btn-solid--secondary btn-solid--sm" style="cursor:pointer;">
           <span>导入 .bib / .csv</span>
           <input type="file" name="file" accept=".bib,.csv" style="display:none;" onchange="this.form.requestSubmit()" />
@@ -71,7 +72,7 @@
           <div style="display:flex;align-items:center;justify-content:space-between;">
             <label style="display:inline-flex;align-items:center;gap:8px;font-size:12.5px;color:#CFD6DF;">
               <input type="checkbox" name="run_immediately" value="true" />
-              <span>跳过满 5 份等待，立即单点入库</span>
+              <span>立即启动单点下载入库</span>
             </label>
             <button type="submit" class="btn-solid btn-solid--positive btn-solid--sm">判重并登记入库</button>
           </div>

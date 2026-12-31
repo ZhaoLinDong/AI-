@@ -22,22 +22,37 @@
   {% endif %}
 
   <div class="pipeline-grid">
-    <!-- 左栏 260px：Jobs 与调度动作 -->
+    <!-- 左栏 272px：Jobs（固定高度可滚动）与调度动作 -->
     <aside class="ts-card" style="display:flex;flex-direction:column;gap:16px;min-height:760px;">
       <div>
-        <h2 style="margin:0 0 10px;font-size:14px;font-weight:700;">
-          {% if latest_batch %}批次 {{ latest_batch.batch_id }}{% else %}暂无运行批次{% endif %}
-        </h2>
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;margin-bottom:10px;">
+          <div style="min-width:0;flex:1;">
+            <h2 style="margin:0;font-size:13.5px;font-weight:700;word-break:break-all;line-height:1.35;">
+              {% if latest_batch %}批次 {{ latest_batch.batch_id }}{% else %}暂无运行批次{% endif %}
+            </h2>
+            {% if latest_items %}
+            <span class="text-muted" style="font-size:11.5px;">共 {{ latest_items|length }} 项 · 滑动浏览</span>
+            {% endif %}
+          </div>
+          {% if latest_batch %}
+          <button type="button" class="btn-solid btn-solid--secondary btn-solid--xs" style="flex-shrink:0;"
+            title="清空当前批次列表并恢复未完成项"
+            onclick="tsPostJson('/api/pipeline/clear-stale', {clear_fetched_papers:false, reset_cursors:false, clear_batch_history:true}, d => '已清空批次列表（清理 ' + d.removed_batches + ' 个批次）').then(d => { if (d) setTimeout(() => location.reload(), 400); })">清空</button>
+          {% endif %}
+        </div>
         {% if latest_items %}
-        <div style="display:flex;flex-direction:column;gap:6px;">
+        <div class="batch-items-scroll" aria-label="批次检查点列表">
           {% for it in latest_items %}
+          {% set is_failed = (not it.checkpoint_ok) and (it.executed_at or it.retry_count > 0) %}
           <button type="button"
-            class="setting-row {% if not it.checkpoint_ok %}text-err{% else %}text-ok{% endif %}"
-            style="width:100%;background:#1B1E24;border:1px solid #343A46;cursor:pointer;font-size:12.5px;"
+            class="batch-item-row {% if it.checkpoint_ok %}text-ok{% elif is_failed %}text-err{% else %}text-secondary{% endif %}"
+            title="{{ it.dataset_name }}"
             hx-get="/partials/pipeline/job-log/{{ it.item_id }}"
             hx-target="#pipeline-bottom-panel" hx-swap="innerHTML">
-            <span>{{ it.dataset_name }}</span>
-            <span>{% if it.checkpoint_ok %}✓{% else %}✗({{ it.retry_count }}){% endif %}</span>
+            <span class="batch-item-name">{{ it.dataset_name }}</span>
+            <span class="batch-item-badge">
+              {% if it.checkpoint_ok %}✓{% elif is_failed %}✗({{ it.retry_count }}){% else %}<span class="text-muted">待执行</span>{% endif %}
+            </span>
           </button>
           {% endfor %}
         </div>
@@ -72,13 +87,13 @@
         <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm"
           onclick="tsPostJson('/api/papers/fetch', {source_keys:['openalex_iclr','openalex_tkde'], keywords:['time series forecasting benchmark dataset']}, d => '已启动论文拉取与 AI 数据集挖掘（' + d.sources_count + ' 个学术源），上方步骤与下方日志将实时高亮更新！').then(d => { if (d) { window.dispatchEvent(new CustomEvent('ts-show-live-logs')); if (window.tsPollPipelineState) window.tsPollPipelineState(); } })">立即拉取新论文</button>
         <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm"
-          onclick="tsPostJson('/api/enrich/trigger', {}, d => '已触发独立 AI 联网补全（状态：' + (d.status || 'accepted') + '）')">触发 AI 联网补全</button>
+          onclick="tsPostJson('/api/enrich/trigger', {}, d => 'AI 联网补全完成：扫描 ' + d.scanned + ' 份，补全 ' + d.enriched + ' 份，失败 ' + d.failed + ' 份').then(d => { if (d) window.dispatchEvent(new CustomEvent('ts-show-live-logs')); })">触发 AI 联网补全</button>
         <button type="button" class="btn-solid btn-solid--positive btn-solid--sm"
           onclick="tsPostJson('/api/staging/cleanup', {}, d => d.is_empty ? '暂存目录已清空检空通过（0 B），已放行下一批次！' : '尚有残留文件，请重试').then(d => { if (d) setTimeout(() => location.reload(), 600); })">清空暂存并检空</button>
         <button type="button" class="btn-solid btn-solid--primary btn-solid--sm"
           onclick="tsPostJson('/api/sync/publish', {}, d => '三份权威文档已推送至百度网盘 SVIP（' + (d.uploaded_files ? d.uploaded_files.length : 0) + ' 个文件）')">重渲染三文档推网盘</button>
         <button type="button" class="btn-solid btn-solid--danger btn-solid--xs" style="margin-top:4px;"
-          onclick="tsPostJson('/api/pipeline/clear-stale', {clear_fetched_papers:true, reset_cursors:true}, d => '已重置进度：清理未运行批次 ' + d.removed_batches + ' 个、重置游标 ' + d.reset_cursors + ' 个、清空待解析论文 ' + d.cleared_papers + ' 篇').then(d => { if (d) { window.dispatchEvent(new CustomEvent('ts-show-live-logs')); if (window.tsPollPipelineState) window.tsPollPipelineState(); } })">重置拉取进度与清空队列</button>
+          onclick="tsPostJson('/api/pipeline/clear-stale', {clear_fetched_papers:true, reset_cursors:true, clear_batch_history:true}, d => '已清空进度与批次列表：清理批次 ' + d.removed_batches + ' 个、重置游标 ' + d.reset_cursors + ' 个、清空待解析论文 ' + d.cleared_papers + ' 篇').then(d => { if (d) setTimeout(() => location.reload(), 450); })">重置拉取进度与清空队列</button>
       </div>
     </aside>
 

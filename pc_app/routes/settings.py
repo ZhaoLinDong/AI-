@@ -11,10 +11,18 @@ from pydantic import BaseModel
 from sqlmodel import Session, select
 
 from pc_app.db import Dataset
+from pc_app.pipeline.acquirers import resolve_builder_python
 from pc_app.pipeline.batch_graph import get_staging_status
 from pc_app.pipeline.doc_sync import DocSyncPublishError, render_and_publish, render_local_docs
 from pc_app.scheduler import InvalidCronError
-from shared.config import AppSettings, HttpClientFactory, MissingConfigError, ProxyConfig, ProxyConfigService
+from shared.config import (
+    DEFAULT_MAX_BATCH_BYTES,
+    AppSettings,
+    HttpClientFactory,
+    MissingConfigError,
+    ProxyConfig,
+    ProxyConfigService,
+)
 from shared.errors import (
     OpenListGatewayProblem,
     ResourceNotFoundProblem,
@@ -71,16 +79,24 @@ def publish_sync_endpoint(request: Request) -> dict[str, Any]:
     docs_dir: Path = request.app.state.workspace_dir / "docs"
     storage = getattr(request.app.state, "storage", None)
     remote_root = getattr(request.app.state, "openlist_root", "/ts_dataset_mirror")
+    pipeline_logs = getattr(request.app.state, "pipeline_logs", None)
+
+    def _log(level: str, msg: str) -> None:
+        if pipeline_logs is not None:
+            pipeline_logs.append(f"[{datetime.now().strftime('%H:%M:%S')}] [{level}] {msg}")
+
     with Session(request.app.state.engine) as session:
         try:
             if storage is not None:
                 report = render_and_publish(session, storage, docs_dir, remote_root=remote_root)
+                _log("OK", f"同步三文档至百度网盘 SVIP 成功（共 {len(report.uploaded_files)} 个文件）。")
                 return {
                     "uploaded_files": report.uploaded_files,
                     "catalog_generated_at": report.catalog_generated_at,
                     "pending_doc_sync": report.pending_doc_sync,
                 }
             rendered = render_local_docs(session, docs_dir)
+            _log("OK", "本地权威清单与三份文档已重渲染（未挂载 OpenList 网关，仅本地更新）。")
             return {
                 "uploaded_files": [
                     str(rendered.catalog_path),
@@ -92,8 +108,10 @@ def publish_sync_endpoint(request: Request) -> dict[str, Any]:
                 "pending_doc_sync": False,
             }
         except (TimeoutError, httpx.TimeoutException) as exc:
+            _log("ERROR", f"同步发布至百度网盘超时：{exc}")
             raise UpstreamTimeoutProblem(detail=f"同步发布至百度网盘超时: {exc}", retryable=True) from exc
         except (StorageError, DocSyncPublishError) as exc:
+            _log("ERROR", f"同步发布至百度网盘失败：{exc}")
             raise OpenListGatewayProblem(detail=f"同步发布失败: {exc}") from exc
 
 
@@ -111,6 +129,8 @@ def get_settings_endpoint(request: Request) -> dict[str, Any]:
         "openlist_url": app_cfg.openlist_url,
         "openlist_root": getattr(request.app.state, "openlist_root", app_cfg.openlist_root),
         "staging_dir": str(request.app.state.staging_dir),
+        "max_batch_bytes": DEFAULT_MAX_BATCH_BYTES,
+        "builder_python": resolve_builder_python(),
         "llm_configured": request.app.state.ai_client is not None,
         "llm_base_url": getattr(request.app.state, "llm_base_url", app_cfg.llm_base_url),
         "llm_model": getattr(request.app.state, "llm_model", app_cfg.llm_model),

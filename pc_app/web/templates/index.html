@@ -169,7 +169,7 @@
         <span class="{% if health.staging_empty %}text-ok{% else %}text-err{% endif %}">
           {% if health.staging_empty %}● 专用暂存目录为空 · 允许下一批次{% else %}● 暂存目录非空 · 批次已锁定{% endif %}
         </span>
-        <span class="text-muted">待下载队列：{{ health.pending_count }} / 5</span>
+        <span class="text-muted">待下载队列：{{ health.pending_count }} 份 · 单批容量上限 80 GB</span>
       </footer>
     </div>
   </div>

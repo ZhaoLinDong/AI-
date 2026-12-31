@@ -267,3 +267,79 @@ def test_tc_t65_ep_006_pipeline_state_and_clear_stale_endpoint(env: dict[str, An
     assert cleared.json()["removed_batches"] == 1
     assert list(env["app"].state.pipeline_logs) == []
     assert env["app"].state.pipeline_state["completed_stages"] == []
+
+
+def test_tc_t65_dt_003_trigger_batch_skips_missing_url_datasets_and_picks_actionable_only(env: dict[str, Any]) -> None:
+    """TC-T65-DT-003 [DT/边界] 触发新批次自动选队时只选含 access_url 的数据集；若全部缺链返回 422 清晰提示。"""
+    with Session(env["engine"]) as session:
+        session.add(
+            Dataset(
+                slug="no_url_ds", name="NoUrlDS", normalized_name="nourlds",
+                acquisition_type="manual_or_unknown", access_url="", access_method="论文未提供链接", status="pending",
+            )
+        )
+        session.commit()
+
+    # 仅存在缺链数据集 → 立即返回 422 提示，不创建僵尸 planning 批次
+    r_none = env["client"].post("/api/batches/trigger", json={"dataset_ids": None})
+    assert r_none.status_code == 422
+    assert "缺失原始下载链接" in r_none.json()["detail"]
+
+    # 新增含下载链接的数据集后 → 自动跳过 NoUrlDS，精准选中含链接项
+    with Session(env["engine"]) as session:
+        ds_ok = Dataset(
+            slug="has_url_ds", name="HasUrlDS", normalized_name="hasurlds",
+            acquisition_type="direct_download", access_url="https://files.example.org/data.csv",
+            access_method="官方直链", status="pending",
+        )
+        session.add(ds_ok)
+        session.commit()
+        session.refresh(ds_ok)
+        ok_id = ds_ok.dataset_id
+
+    r_ok = env["client"].post("/api/batches/trigger", json={"dataset_ids": None})
+    assert r_ok.status_code == 202
+    assert r_ok.json()["dataset_ids"] == [ok_id]
+
+
+# ---------------------------------------------------------------------------
+# 6. [T8.3 80 GB 容量进度条、probe_capacity 节点与 ts_builder 路径展示]
+# ---------------------------------------------------------------------------
+
+
+def test_tc_t83_ep_001_pipeline_renders_80gb_capacity_meter_and_probe_capacity_node(env: dict[str, Any]) -> None:
+    """TC-T83-EP-001 [EP/T8.3] /api/pipeline/state 与 /pipeline 返回并渲染 80 GB 动态容量进度条及 probe_capacity 节点。"""
+    (env["staging"] / "sample.csv").write_bytes(b"x" * 1024)
+    st_resp = env["client"].get("/api/pipeline/state")
+    assert st_resp.status_code == 200
+    st = st_resp.json()
+    assert st["staging_used_bytes"] == 1024
+    assert st["max_batch_bytes"] == 80 * 1024 * 1024 * 1024
+
+    page_resp = env["client"].get("/pipeline")
+    assert page_resp.status_code == 200
+    html = page_resp.text
+    assert "80.00 GB" in html
+    assert "暂存容量" in html
+    assert "满 5 份" not in html
+    m = re.search(r'<script id="dag-graph-json" type="application/json">(.*?)</script>', html, re.S)
+    assert m is not None
+    dag = json.loads(m.group(1))
+    assert "probe_capacity" in {n["id"] for n in dag["nodes"]}
+
+    home_html = env["client"].get("/").text
+    assert "80 GB" in home_html
+
+
+def test_tc_t83_ep_002_settings_renders_80gb_limit_and_builder_python_path(env: dict[str, Any]) -> None:
+    """TC-T83-EP-002 [EP/T8.3] /api/settings 与 /settings 展示 80 GB 单批容量阈值与代码构建 Python 环境路径。"""
+    api_resp = env["client"].get("/api/settings")
+    assert api_resp.status_code == 200
+    cfg = api_resp.json()
+    assert cfg["max_batch_bytes"] == 80 * 1024 * 1024 * 1024
+    assert cfg["builder_python"]
+
+    html = env["client"].get("/settings").text
+    assert "80 GB" in html
+    assert "代码构建解释器" in html
+    assert cfg["builder_python"] in html

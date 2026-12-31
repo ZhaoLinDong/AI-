@@ -18,6 +18,8 @@ from sqlalchemy import (
 )
 from sqlmodel import Field, Relationship, SQLModel, create_engine
 
+from shared.config import DEFAULT_MAX_BATCH_BYTES
+
 EPOCH_DT = datetime(1970, 1, 1, 0, 0, 0)
 
 
@@ -188,7 +190,7 @@ class BatchJob(SQLModel, table=True):
     __tablename__ = "batch_jobs"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('planning','running','paused_cleanup','completed')",
+            "status IN ('planning','running','paused_cleanup','completed','failed')",
             name="ck_batch_jobs_status",
         ),
     )
@@ -196,6 +198,14 @@ class BatchJob(SQLModel, table=True):
     batch_id: str = Field(sa_column=Column(String(64), primary_key=True, nullable=False))
     thread_id: str = Field(sa_column=Column(String(64), unique=True, nullable=False))
     target_size: int = Field(default=5, sa_column=Column(SmallInteger, nullable=False, server_default=text("5")))
+    max_batch_bytes: int = Field(
+        default=DEFAULT_MAX_BATCH_BYTES,
+        sa_column=Column(BigInteger, nullable=False, server_default=text(str(DEFAULT_MAX_BATCH_BYTES))),
+    )
+    staged_bytes: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, server_default=text("0")),
+    )
     status: str = Field(
         default="planning",
         sa_column=Column(String(24), nullable=False, server_default=text("'planning'")),
@@ -312,3 +322,14 @@ def create_db_engine(db_url: str, *, busy_timeout_ms: int = 5000) -> Engine:
 
 def init_db(engine: Engine) -> None:
     SQLModel.metadata.create_all(engine)
+    if engine.dialect.name == "sqlite":
+        with engine.begin() as conn:
+            cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(batch_jobs)").fetchall()}
+            if cols and "max_batch_bytes" not in cols:
+                conn.exec_driver_sql(
+                    f"ALTER TABLE batch_jobs ADD COLUMN max_batch_bytes BIGINT NOT NULL DEFAULT {DEFAULT_MAX_BATCH_BYTES}"
+                )
+            if cols and "staged_bytes" not in cols:
+                conn.exec_driver_sql(
+                    "ALTER TABLE batch_jobs ADD COLUMN staged_bytes BIGINT NOT NULL DEFAULT 0"
+                )

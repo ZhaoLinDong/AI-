@@ -13,8 +13,9 @@ import tarfile
 import zipfile
 from pathlib import Path
 from typing import Any, Callable, Literal
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
+from bs4 import BeautifulSoup
 import gdown
 import git
 import httpx
@@ -23,10 +24,23 @@ from pydantic import BaseModel
 from tenacity import Retrying, retry_if_exception_type, stop_after_attempt, wait_fixed
 
 from pc_app.pipeline.ai_extractor import StructuredAIClient
-from shared.config import HttpClientFactory, ProxyConfig
+from shared.config import DEFAULT_BUILDER_PYTHON, HttpClientFactory, ProxyConfig
 from shared.schemas import BatchTaskPlanItem, BuildCommandPlan
 
 _HTML_PREFIXES = (b"<!doctype html", b"<html", b"<head", b"<body")
+_DATA_EXTENSIONS = (".zip", ".tar.gz", ".tgz", ".csv", ".parquet", ".npz", ".npy", ".h5", ".hdf5", ".xlsx", ".gz", ".7z", ".ts")
+_RESTRICTED_DOMAINS: dict[str, str] = {
+    "physionet.org": "该链接为受限实名医学库（PhysioNet），需实名认证并签协议登录后人工获取，无法匿名自动下载",
+}
+_ZENODO_RECORD_RE = re.compile(r"zenodo\.org/records?/(\d+)", re.IGNORECASE)
+_UCI_ZIP_RE = re.compile(r"/static/public/\d+/[^\s\"'<>]+\.zip", re.IGNORECASE)
+_README_GDRIVE_RE = re.compile(r"https?://drive\.google\.com/(?:drive/folders/|file/d/|uc\?)[^\s\"'<>)\]]+", re.IGNORECASE)
+_README_HF_RE = re.compile(r"https?://huggingface\.co/datasets/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", re.IGNORECASE)
+_README_ZENODO_RE = re.compile(r"https?://zenodo\.org/records?/\d+", re.IGNORECASE)
+_README_DIRECT_FILE_RE = re.compile(
+    r"https?://[^\s\"'<>)\]]+\.(?:zip|tar\.gz|tgz|csv|parquet|npz|h5)(?:\?[^\s\"'<>)\]]+)?",
+    re.IGNORECASE,
+)
 _ALLOWED_EXECUTABLES = frozenset({"python", "python3", "bash", "sh", "unzip", "tar"})
 _FORBIDDEN_SHELL_PATTERNS = (";", "&&", "||", "|", "`", "$(", ">", "<", "\n", "\r")
 _FORBIDDEN_TOKENS = frozenset(
@@ -50,12 +64,26 @@ class AcquireTimeoutError(AcquireError):
     pass
 
 
+class CapacityOverflowError(AcquireError):
+    pass
+
+
+class RestrictedSourceError(AcquireError):
+    pass
+
+
 class CommandSafetyError(ValueError):
     pass
 
 
 class _RetryableHttpError(AcquireError):
     pass
+
+
+class SizeProbeResult(BaseModel):
+    estimated_bytes: int | None = None
+    restricted_reason: str = ""
+    resolved_url: str = ""
 
 
 class AcquireArtifact(BaseModel):
@@ -75,14 +103,194 @@ class VerificationResult(BaseModel):
     failure_reason: str = ""
 
 
-def _infer_filename(plan_item: BatchTaskPlanItem) -> str:
-    parsed = urlparse(plan_item.source_url)
+def _check_restricted_source(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    for domain, reason in _RESTRICTED_DOMAINS.items():
+        if host == domain or host.endswith(f".{domain}"):
+            return reason
+    return ""
+
+
+def resolve_builder_python(
+    preferred_path: str | Path | None = None,
+    *,
+    check_default_conda: bool = True,
+) -> str:
+    if preferred_path is not None and str(preferred_path).strip():
+        cand = Path(preferred_path)
+        if cand.is_file():
+            return str(cand)
+    if check_default_conda:
+        env_override = os.environ.get("TSM_BUILDER_PYTHON", "").strip()
+        if env_override and Path(env_override).is_file():
+            return env_override
+        default_cand = Path(DEFAULT_BUILDER_PYTHON)
+        if default_cand.is_file():
+            return str(default_cand)
+    return sys.executable
+
+
+def _infer_filename_from_url(url: str, slug: str, download_tool: str = "httpx") -> str:
+    parsed = urlparse(url)
     candidate = Path(parsed.path).name
     if candidate and "." in candidate:
-        return candidate
-    if plan_item.download_tool == "gdown":
-        return f"{plan_item.slug}.zip"
-    return f"{plan_item.slug}.csv"
+        ext = candidate.rsplit(".", 1)[-1]
+        if ext and not ext.isdigit():
+            return candidate
+    if download_tool == "gdown":
+        return f"{slug}.zip"
+    return f"{slug}.csv"
+
+
+def _infer_filename(plan_item: BatchTaskPlanItem) -> str:
+    return _infer_filename_from_url(plan_item.source_url, plan_item.slug, plan_item.download_tool)
+
+
+def probe_remote_size(
+    plan_item: BatchTaskPlanItem,
+    proxy_cfg: ProxyConfig | None,
+    *,
+    timeout: float = 10.0,
+) -> SizeProbeResult:
+    url = plan_item.source_url.strip()
+    restricted = _check_restricted_source(url)
+    if restricted:
+        return SizeProbeResult(estimated_bytes=None, restricted_reason=restricted, resolved_url=url)
+
+    if not url.startswith(("http://", "https://")) or plan_item.branch_type == "code_build":
+        return SizeProbeResult(estimated_bytes=None, restricted_reason="", resolved_url=url)
+
+    client = HttpClientFactory.build_client("overseas", proxy_cfg=proxy_cfg, timeout=timeout)
+    try:
+        zen_match = _ZENODO_RECORD_RE.search(url)
+        if zen_match:
+            record_id = zen_match.group(1)
+            resp = client.get(f"https://zenodo.org/api/records/{record_id}")
+            if resp.status_code == 200:
+                files = resp.json().get("files") or []
+                sizes = [int(f["size"]) for f in files if isinstance(f, dict) and isinstance(f.get("size"), int) and f["size"] > 0]
+                if sizes:
+                    return SizeProbeResult(estimated_bytes=sum(sizes), resolved_url=url)
+            return SizeProbeResult(estimated_bytes=None, resolved_url=url)
+
+        resp = client.head(url)
+        final_url = str(resp.url)
+        final_restricted = _check_restricted_source(final_url)
+        if final_restricted:
+            return SizeProbeResult(estimated_bytes=None, restricted_reason=final_restricted, resolved_url=final_url)
+        ctype = (resp.headers.get("content-type") or "").lower()
+        clen = resp.headers.get("content-length")
+        if "text/html" not in ctype and clen and clen.isdigit() and int(clen) > 0:
+            return SizeProbeResult(estimated_bytes=int(clen), resolved_url=final_url)
+        return SizeProbeResult(estimated_bytes=None, resolved_url=final_url)
+    except Exception:
+        return SizeProbeResult(estimated_bytes=None, resolved_url=url)
+    finally:
+        client.close()
+
+
+def _default_datahugger_download(
+    *,
+    resource: str,
+    output_dir: Path,
+    max_file_size: int | None,
+    proxy_url: str | None,
+) -> Path:
+    import datahugger
+
+    old_http = os.environ.get("HTTP_PROXY")
+    old_https = os.environ.get("HTTPS_PROXY")
+    try:
+        if proxy_url:
+            os.environ["HTTP_PROXY"] = proxy_url
+            os.environ["HTTPS_PROXY"] = proxy_url
+        datahugger.get(
+            resource,
+            str(output_dir),
+            max_file_size=max_file_size,
+            unzip=False,
+            progress=False,
+        )
+        files = [
+            p
+            for p in output_dir.rglob("*")
+            if p.is_file() and not p.name.startswith(".") and not p.name.endswith(".part")
+        ]
+        if not files:
+            raise AcquireError(f"datahugger 未能从 {resource} 下载到有效数据文件（可能均超过容量上限或不受支持）")
+        files.sort(key=lambda p: p.stat().st_size, reverse=True)
+        return files[0]
+    except AcquireError:
+        raise
+    except Exception as exc:
+        raise AcquireError(f"datahugger 学术仓库下载失败 ({resource}): {exc}") from exc
+    finally:
+        if old_http is None:
+            os.environ.pop("HTTP_PROXY", None)
+        else:
+            os.environ["HTTP_PROXY"] = old_http
+        if old_https is None:
+            os.environ.pop("HTTPS_PROXY", None)
+        else:
+            os.environ["HTTPS_PROXY"] = old_https
+
+
+def _resolve_html_download_link(html_text: str, final_url: str) -> str | None:
+    uci_match = _UCI_ZIP_RE.search(html_text)
+    if uci_match:
+        return urljoin(final_url, uci_match.group(0))
+
+    soup = BeautifulSoup(html_text, "lxml")
+    for anchor in soup.find_all("a", href=True):
+        href = str(anchor["href"]).strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:")):
+            continue
+        abs_url = urljoin(final_url, href)
+        path_low = urlparse(abs_url).path.lower()
+        if any(path_low.endswith(ext) for ext in _DATA_EXTENSIONS):
+            return abs_url
+    return None
+
+
+def _stream_http_file(
+    client: httpx.Client,
+    url: str,
+    part: Path,
+    *,
+    max_bytes: int | None,
+    retry_wait_seconds: float,
+) -> tuple[str, str]:
+    retrying = Retrying(
+        stop=stop_after_attempt(3),
+        wait=wait_fixed(retry_wait_seconds),
+        retry=retry_if_exception_type((httpx.TimeoutException, _RetryableHttpError)),
+        reraise=True,
+    )
+    final_url = url
+    content_type = ""
+    for attempt in retrying:
+        with attempt:
+            with client.stream("GET", url) as resp:
+                if resp.status_code in (429, 502, 503, 504):
+                    raise _RetryableHttpError(f"下载源瞬时故障 HTTP {resp.status_code}")
+                if resp.status_code >= 400:
+                    raise AcquireError(f"直接下载失败 HTTP {resp.status_code}: {url}")
+                final_url = str(resp.url)
+                final_restricted = _check_restricted_source(final_url)
+                if final_restricted:
+                    raise RestrictedSourceError(final_restricted)
+                content_type = (resp.headers.get("content-type") or "").lower()
+                clen = resp.headers.get("content-length")
+                if max_bytes is not None and clen and clen.isdigit() and int(clen) > max_bytes:
+                    raise CapacityOverflowError(f"目标文件体积 {int(clen)} B 超过当前批次容量上限 {max_bytes} B")
+                received = 0
+                with part.open("wb") as fh:
+                    for chunk in resp.iter_bytes():
+                        received += len(chunk)
+                        if max_bytes is not None and received > max_bytes:
+                            raise CapacityOverflowError(f"流式下载体积已超过当前批次容量上限（80 GB 门控，限制 {max_bytes} B）")
+                        fh.write(chunk)
+    return final_url, content_type
 
 
 def _extract_hf_repo_id(url: str) -> str:
@@ -124,12 +332,37 @@ def execute_direct_download(
     proxy_cfg: ProxyConfig | None,
     *,
     retry_wait_seconds: float = 0.5,
+    max_bytes: int | None = None,
     gdown_fn: Callable[..., Any] | None = None,
     hf_download_fn: Callable[..., Path] | None = None,
+    datahugger_fn: Callable[..., Path] | None = None,
 ) -> AcquireArtifact:
+    restricted = _check_restricted_source(plan_item.source_url)
+    if restricted:
+        raise RestrictedSourceError(restricted)
+
     target_dir = staging_dir / plan_item.slug
     target_dir.mkdir(parents=True, exist_ok=True)
     proxy_url = proxy_cfg.url if proxy_cfg is not None else None
+
+    if plan_item.download_tool == "datahugger":
+        runner = datahugger_fn or _default_datahugger_download
+        out_path = runner(
+            resource=plan_item.source_url,
+            output_dir=target_dir,
+            max_file_size=max_bytes,
+            proxy_url=proxy_url,
+        )
+        resolved_out = Path(out_path)
+        if not resolved_out.is_file():
+            raise AcquireError(f"datahugger 下载未产出有效文件: {plan_item.source_url}")
+        return AcquireArtifact(
+            dataset_id=plan_item.dataset_id,
+            slug=plan_item.slug,
+            local_path=resolved_out,
+            tool_used="datahugger",
+            branch_type="direct_download",
+        )
 
     if plan_item.download_tool == "gdown":
         dest = target_dir / _infer_filename(plan_item)
@@ -160,23 +393,63 @@ def execute_direct_download(
     dest = target_dir / _infer_filename(plan_item)
     part = target_dir / f"{dest.name}.part"
     client = HttpClientFactory.build_client("overseas", proxy_cfg=proxy_cfg)
-    retrying = Retrying(
-        stop=stop_after_attempt(3),
-        wait=wait_fixed(retry_wait_seconds),
-        retry=retry_if_exception_type((httpx.TimeoutException, _RetryableHttpError)),
-        reraise=True,
-    )
     try:
-        for attempt in retrying:
-            with attempt:
-                with client.stream("GET", plan_item.source_url) as resp:
-                    if resp.status_code in (429, 502, 503, 504):
-                        raise _RetryableHttpError(f"下载源瞬时故障 HTTP {resp.status_code}")
-                    if resp.status_code >= 400:
-                        raise AcquireError(f"直接下载失败 HTTP {resp.status_code}: {plan_item.source_url}")
-                    with part.open("wb") as fh:
-                        for chunk in resp.iter_bytes():
-                            fh.write(chunk)
+        final_url, content_type = _stream_http_file(
+            client,
+            plan_item.source_url,
+            part,
+            max_bytes=max_bytes,
+            retry_wait_seconds=retry_wait_seconds,
+        )
+        head = part.read_bytes()[:512].lstrip().lower() if part.is_file() else b""
+        is_html = ("text/html" in content_type) or any(head.startswith(p) for p in _HTML_PREFIXES)
+        if is_html:
+            html_text = part.read_text(encoding="utf-8", errors="ignore")
+            if part.exists():
+                part.unlink()
+            resolved_file_url = _resolve_html_download_link(html_text, final_url)
+            if resolved_file_url:
+                dest = target_dir / _infer_filename_from_url(resolved_file_url, plan_item.slug, "httpx")
+                part = target_dir / f"{dest.name}.part"
+                _stream_http_file(
+                    client,
+                    resolved_file_url,
+                    part,
+                    max_bytes=max_bytes,
+                    retry_wait_seconds=retry_wait_seconds,
+                )
+                part.replace(dest)
+                return AcquireArtifact(
+                    dataset_id=plan_item.dataset_id,
+                    slug=plan_item.slug,
+                    local_path=dest,
+                    tool_used="httpx",
+                    branch_type="direct_download",
+                )
+
+            # 无直接数据链接时尝试交由 datahugger 解析学术仓库（Zenodo/Figshare/Dryad/Dataverse/OSF 等）
+            dh_runner = datahugger_fn or _default_datahugger_download
+            try:
+                dh_out = Path(
+                    dh_runner(
+                        resource=final_url,
+                        output_dir=target_dir,
+                        max_file_size=max_bytes,
+                        proxy_url=proxy_url,
+                    )
+                )
+                if dh_out.is_file():
+                    return AcquireArtifact(
+                        dataset_id=plan_item.dataset_id,
+                        slug=plan_item.slug,
+                        local_path=dh_out,
+                        tool_used="datahugger",
+                        branch_type="direct_download",
+                    )
+            except Exception as dh_exc:
+                raise AcquireError(f"链接返回 HTML 落地页且未解析到可下载数据集直链 ({final_url}): {dh_exc}") from dh_exc
+            raise AcquireError(f"链接返回 HTML 落地页且未解析到可下载数据集直链: {final_url}")
+
         part.replace(dest)
         return AcquireArtifact(
             dataset_id=plan_item.dataset_id,
@@ -434,6 +707,31 @@ def _clone_repository(source_url: str, repo_dir: Path, proxy_cfg: ProxyConfig | 
             repo.close()
 
 
+def _extract_readme_data_link(repo_dir: Path) -> tuple[str, str] | None:
+    readme_text = ""
+    for cand in ("README.md", "readme.md", "README.rst", "README.txt"):
+        fp = repo_dir / cand
+        if fp.is_file():
+            readme_text = fp.read_text(encoding="utf-8", errors="ignore")[:16000]
+            break
+    if not readme_text:
+        return None
+
+    for tool, pattern in (
+        ("datahugger", _README_ZENODO_RE),
+        ("huggingface_hub", _README_HF_RE),
+        ("gdown", _README_GDRIVE_RE),
+        ("httpx", _README_DIRECT_FILE_RE),
+    ):
+        match = pattern.search(readme_text)
+        if match:
+            found_url = match.group(0).rstrip(".,);]")
+            if "shields.io" in found_url.lower():
+                continue
+            return tool, found_url
+    return None
+
+
 def execute_code_build(
     plan_item: BatchTaskPlanItem,
     staging_dir: Path,
@@ -442,6 +740,8 @@ def execute_code_build(
     *,
     timeout_seconds: int = 600,
     python_executable: str | None = None,
+    direct_downloader: Callable[..., AcquireArtifact] | None = None,
+    max_bytes: int | None = None,
 ) -> AcquireArtifact:
     repo_dir = staging_dir / plan_item.slug / "repo"
     if repo_dir.exists():
@@ -449,6 +749,25 @@ def execute_code_build(
     repo_dir.parent.mkdir(parents=True, exist_ok=True)
 
     _clone_repository(plan_item.source_url, repo_dir, proxy_cfg)
+
+    # 优先从仓库 README 提取现成数据直链（Zenodo / HuggingFace / Google Drive / 直链）
+    readme_link = _extract_readme_data_link(repo_dir)
+    if readme_link is not None:
+        dl_tool, dl_url = readme_link
+        dl_plan = plan_item.model_copy(
+            update={
+                "branch_type": "direct_download",
+                "source_url": dl_url,
+                "download_tool": dl_tool,
+            }
+        )
+        try:
+            if direct_downloader is not None:
+                return direct_downloader(dl_plan, staging_dir, proxy_cfg)
+            return execute_direct_download(dl_plan, staging_dir, proxy_cfg, max_bytes=max_bytes)
+        except Exception:
+            # README 直链尝试失败时优雅回退至仓库脚本构建
+            pass
 
     repo_context, has_guidance = _collect_repo_context(repo_dir)
     if not has_guidance:
@@ -484,7 +803,7 @@ def execute_code_build(
         sandbox_env["HTTP_PROXY"] = proxy_cfg.url
         sandbox_env["HTTPS_PROXY"] = proxy_cfg.url
 
-    py_bin = python_executable or sys.executable
+    py_bin = resolve_builder_python(preferred_path=python_executable)
     for argv in argv_list:
         exec_argv = [py_bin, *argv[1:]] if argv[0].lower() in ("python", "python3") else list(argv)
         try:
@@ -497,6 +816,20 @@ def execute_code_build(
                 text=True,
                 check=False,
             )
+        except PermissionError:
+            if py_bin != sys.executable and argv[0].lower() in ("python", "python3"):
+                exec_argv = [sys.executable, *argv[1:]]
+                proc = subprocess.run(
+                    exec_argv,
+                    cwd=str(work_dir),
+                    env=sandbox_env,
+                    timeout=timeout_seconds,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            else:
+                raise
         except subprocess.TimeoutExpired as exc:
             raise AcquireTimeoutError(f"构建脚本执行超时（>{timeout_seconds}s）: {' '.join(argv)}") from exc
         if proc.returncode != 0:

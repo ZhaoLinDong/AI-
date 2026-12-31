@@ -42,7 +42,7 @@
           {% endfor %}
         </div>
         {% else %}
-        <p class="text-muted" style="margin:0;font-size:12.5px;">暂无运行批次与检查点记录，待凑满 5 份或手动触发启动。</p>
+        <p class="text-muted" style="margin:0;font-size:12.5px;">暂无运行批次与检查点记录，满 80 GB 或本轮队列下载完毕自动推送百度网盘。</p>
         {% endif %}
       </div>
 
@@ -52,11 +52,19 @@
           <span id="fetched-papers-count" class="text-secondary" style="font-weight:600;">{{ fetched_papers_count }} 篇</span>
         </div>
         <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:8px;">
-          <span class="text-secondary">下一批队列进度</span>
-          <span id="pending-queue-text" class="text-ok">{{ pending_count }} / 5</span>
+          <span class="text-secondary">可自动下载队列</span>
+          <span id="pending-queue-text" class="text-ok">{{ actionable_pending_count }} 份</span>
         </div>
-        <div style="height:8px;background:#181B20;border-radius:4px;overflow:hidden;">
-          <div id="pending-queue-bar" style="height:100%;width:{{ [pending_count * 20, 100]|min }}%;background:#3B7682;transition:width 240ms ease;"></div>
+        <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:6px;">
+          <span class="text-secondary">暂存容量上限</span>
+          <span id="staging-capacity-text" class="text-secondary">{{ "%.2f"|format(staging_used_gb) }} / {{ "%.2f"|format(max_batch_gb) }} GB</span>
+        </div>
+        <div style="height:8px;background:#181B20;border-radius:4px;overflow:hidden;margin-bottom:8px;">
+          <div id="staging-capacity-bar" style="height:100%;width:{{ capacity_pct }}%;background:#3B7682;transition:width 240ms ease;"></div>
+        </div>
+        <div style="display:flex;justify-content:space-between;font-size:12px;">
+          <span class="text-muted">缺链接待人工补全</span>
+          <span id="missing-url-count" class="text-muted">{{ missing_url_pending_count }} 份</span>
         </div>
       </div>
 
@@ -70,9 +78,7 @@
         <button type="button" class="btn-solid btn-solid--primary btn-solid--sm"
           onclick="tsPostJson('/api/sync/publish', {}, d => '三份权威文档已推送至百度网盘 SVIP（' + (d.uploaded_files ? d.uploaded_files.length : 0) + ' 个文件）')">重渲染三文档推网盘</button>
         <button type="button" class="btn-solid btn-solid--danger btn-solid--xs" style="margin-top:4px;"
-          onclick="tsPostJson('/api/pipeline/clear-stale', {clear_fetched_papers:false}, d => '已清理未运行批次 ' + d.removed_batches + ' 个并清空日志').then(d => { if (d) { window.dispatchEvent(new CustomEvent('ts-show-live-logs')); if (window.tsPollPipelineState) window.tsPollPipelineState(); } })">清理未运行批次与日志</button>
-        <button type="button" class="btn-solid btn-solid--secondary btn-solid--xs"
-          onclick="tsPostJson('/api/pipeline/clear-stale', {clear_fetched_papers:true}, d => '已移除未解析论文 ' + d.cleared_papers + ' 篇并重置队列').then(d => { if (d) { window.dispatchEvent(new CustomEvent('ts-show-live-logs')); if (window.tsPollPipelineState) window.tsPollPipelineState(); } })">清空待解析论文队列</button>
+          onclick="tsPostJson('/api/pipeline/clear-stale', {clear_fetched_papers:true, reset_cursors:true}, d => '已重置进度：清理未运行批次 ' + d.removed_batches + ' 个、重置游标 ' + d.reset_cursors + ' 个、清空待解析论文 ' + d.cleared_papers + ' 篇').then(d => { if (d) { window.dispatchEvent(new CustomEvent('ts-show-live-logs')); if (window.tsPollPipelineState) window.tsPollPipelineState(); } })">重置拉取进度与清空队列</button>
       </div>
     </aside>
 
@@ -84,7 +90,7 @@
           <span class="{% if staging.is_empty %}text-ok{% else %}text-err{% endif %}">
             暂存闸门：{% if staging.is_empty %}0 B 放行{% else %}残留 {{ staging.remaining_entries|length }} 项锁定{% endif %}
           </span>
-          <span id="pipeline-pending-summary" class="text-muted">待下载：{{ pending_count }} / 5</span>
+          <span id="pipeline-pending-summary" class="text-muted">可下载：{{ actionable_pending_count }} 份 · 暂存容量：{{ "%.2f"|format(staging_used_gb) }} / {{ "%.2f"|format(max_batch_gb) }} GB</span>
           <span id="pipeline-live-detail" class="text-secondary" style="font-size:12.5px;">{{ pipeline_state.current_detail }}</span>
         </div>
         <div style="display:flex;gap:12px;">
@@ -92,7 +98,7 @@
             {% if not staging.is_empty %}disabled title="请先清空暂存目录"{% endif %}
             onclick="tsPostJson('/api/batches/trigger', {dataset_ids: null}, d => '已受理批次 ' + d.batch_id + '（共 ' + d.dataset_ids.length + ' 份），可在下方查看执行日志！').then(d => { if (d) { window.dispatchEvent(new CustomEvent('ts-show-live-logs')); if (window.tsPollPipelineState) window.tsPollPipelineState(); } })">触发新批次</button>
           <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm"
-            onclick="tsPostJson('/api/sync/publish', {}, d => '已同步三文档至百度网盘 SVIP（' + (d.uploaded_files ? d.uploaded_files.length : 0) + ' 个文件）')">同步三文档</button>
+            onclick="tsPostJson('/api/sync/publish', {}, d => '已同步三文档至百度网盘 SVIP（' + (d.uploaded_files ? d.uploaded_files.length : 0) + ' 个文件）').then(d => { if (d) window.dispatchEvent(new CustomEvent('ts-show-live-logs')); })">同步三文档</button>
         </div>
       </section>
 
@@ -114,7 +120,7 @@
           <span class="pipe-arrow">→</span>
           <div class="pipe-stage" data-stage-id="code_dedup"><span class="pipe-stage-dot"></span><span>⑤ 代码判重入库</span></div>
           <span class="pipe-arrow">→</span>
-          <div class="pipe-stage" data-stage-id="batch_sync"><span class="pipe-stage-dot"></span><span>⑥ 满 5 份推 SVIP</span></div>
+          <div class="pipe-stage" data-stage-id="batch_sync"><span class="pipe-stage-dot"></span><span>⑥ 满 80 GB / 队空推 SVIP</span></div>
         </div>
 
         <svg id="dag-svg" width="100%" height="230" preserveAspectRatio="xMidYMid meet" role="img" aria-label="流水线节点拓扑图"></svg>
@@ -285,11 +291,25 @@
       }
       const pendText = document.getElementById("pending-queue-text");
       const pendSum = document.getElementById("pipeline-pending-summary");
-      const pendBar = document.getElementById("pending-queue-bar");
-      if (typeof st.pending_count === "number") {
-        if (pendText) pendText.textContent = st.pending_count + " / 5";
-        if (pendSum) pendSum.textContent = "待下载：" + st.pending_count + " / 5";
-        if (pendBar) pendBar.style.width = Math.min(st.pending_count * 20, 100) + "%";
+      const capText = document.getElementById("staging-capacity-text");
+      const capBar = document.getElementById("staging-capacity-bar");
+      const missEl = document.getElementById("missing-url-count");
+      const actionable = typeof st.actionable_pending_count === "number" ? st.actionable_pending_count : st.pending_count;
+      const usedBytes = typeof st.staging_used_bytes === "number" ? st.staging_used_bytes : 0;
+      const maxBytes = typeof st.max_batch_bytes === "number" && st.max_batch_bytes > 0 ? st.max_batch_bytes : 85899345920;
+      const usedGb = (usedBytes / (1024 * 1024 * 1024)).toFixed(2);
+      const maxGb = (maxBytes / (1024 * 1024 * 1024)).toFixed(2);
+      const pct = Math.min((usedBytes * 100) / maxBytes, 100).toFixed(1);
+      if (typeof actionable === "number") {
+        if (pendText) pendText.textContent = actionable + " 份";
+      }
+      if (capText) capText.textContent = usedGb + " / " + maxGb + " GB";
+      if (capBar) capBar.style.width = pct + "%";
+      if (pendSum && typeof st.pending_count === "number") {
+        pendSum.textContent = "可下载：" + actionable + " 份 · 暂存容量：" + usedGb + " / " + maxGb + " GB";
+      }
+      if (missEl && typeof st.missing_url_pending_count === "number") {
+        missEl.textContent = st.missing_url_pending_count + " 份";
       }
     }
 

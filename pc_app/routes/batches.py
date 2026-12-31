@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
 from pc_app.db import BatchItem, BatchJob, Dataset, FailureLog
@@ -17,6 +17,7 @@ from pc_app.pipeline.batch_graph import (
     run_batch,
 )
 from pc_app.routes.papers import update_pipeline_state
+from shared.config import DEFAULT_MAX_BATCH_BYTES
 from shared.errors import ResourceNotFoundProblem, StagingNotEmptyProblem, ValidationProblem
 
 router = APIRouter(tags=["batches"])
@@ -25,6 +26,7 @@ router = APIRouter(tags=["batches"])
 class TriggerBatchRequest(BaseModel):
     dataset_ids: list[int] | None = None
     resume_batch_id: str | None = None
+    max_batch_bytes: int = Field(default=DEFAULT_MAX_BATCH_BYTES, ge=1)
 
 
 class StagingCleanupRequest(BaseModel):
@@ -47,6 +49,7 @@ def _run_batch_background(
     staging_dir: Path,
     workspace_dir: Path,
     proxy_cfg: Any,
+    max_batch_bytes: int = DEFAULT_MAX_BATCH_BYTES,
     remote_root: str = "/ts_dataset_mirror",
     pipeline_logs: deque[str] | None = None,
     pipeline_state: dict[str, Any] | None = None,
@@ -71,9 +74,9 @@ def _run_batch_background(
         reset=True,
         running=True,
         active_stage="check_gate",
-        detail=f"开始执行批次 {batch_id}（{len(dataset_ids)} 份数据集）...",
+        detail=f"开始执行动态容量批次 {batch_id}（候选 {len(dataset_ids)} 份，上限 {max_batch_bytes / (1024**3):.2f} GB）...",
     )
-    _log("INFO", f"开始执行批次 {batch_id}，包含数据集 IDs={dataset_ids}...")
+    _log("INFO", f"开始执行动态容量批次 {batch_id}，候选数据集 IDs={dataset_ids}，容量上限={max_batch_bytes} B...")
 
     def _on_stage(node_id: str, st_kind: str, msg: str) -> None:
         if st_kind == "active":
@@ -97,26 +100,32 @@ def _run_batch_background(
                 local_docs_dir=workspace_dir / "docs",
                 checkpoint_db_path=workspace_dir / "db" / "checkpoints.sqlite",
                 proxy_cfg=proxy_cfg,
+                max_batch_bytes=max_batch_bytes,
                 remote_root=remote_root,
                 on_stage=_on_stage,
             )
             _log(
                 "OK",
-                f"批次 {batch_id} 完成（status={summary.status}，成功 {len(summary.succeeded_ids)}，失败 {len(summary.failed_ids)}）。",
+                f"批次 {batch_id} 完成（status={summary.status}，成功 {len(summary.succeeded_ids)}，失败 {len(summary.failed_ids)}，延后 {len(summary.deferred_ids)}，已暂存 {summary.staged_bytes} B）。",
             )
             update_pipeline_state(
                 pipeline_state,
                 running=False,
                 active_stage=None,
-                detail=f"批次 {batch_id} 已结束（成功 {len(summary.succeeded_ids)} / 失败 {len(summary.failed_ids)}）",
+                detail=f"批次 {batch_id} 已结束（成功 {len(summary.succeeded_ids)} / 失败 {len(summary.failed_ids)} / 延后 {len(summary.deferred_ids)}）",
             )
         except Exception as exc:
+            job_row = session.get(BatchJob, batch_id)
+            if job_row is not None and job_row.status == "planning":
+                job_row.status = "paused_cleanup"
+                session.commit()
             _log("ERROR", f"批次 {batch_id} 执行失败：{exc}")
             update_pipeline_state(
                 pipeline_state,
                 running=False,
                 active_stage=None,
-                detail=f"批次 {batch_id} 执行异常：{exc}",
+                failed="plan_batch",
+                detail=f"批次 {batch_id} 执行失败：{exc}",
             )
             return
 
@@ -126,8 +135,13 @@ def list_batches(
     request: Request,
     limit: int = Query(default=10, ge=1, le=100),
 ) -> dict[str, Any]:
+    staging = _staging_dir(request)
     with Session(request.app.state.engine) as session:
-        pending_count = len(list(session.exec(select(Dataset).where(Dataset.status == "pending")).all()))
+        st = get_staging_status(staging, db=session)
+        all_pending = list(session.exec(select(Dataset).where(Dataset.status == "pending")).all())
+        pending_count = len(all_pending)
+        actionable_count = sum(1 for d in all_pending if (d.access_url or "").strip())
+        missing_url_count = pending_count - actionable_count
         jobs = list(
             session.exec(select(BatchJob).order_by(BatchJob.created_at.desc()).limit(limit)).all()
         )
@@ -142,6 +156,8 @@ def list_batches(
                     "batch_id": job.batch_id,
                     "thread_id": job.thread_id,
                     "target_size": job.target_size,
+                    "max_batch_bytes": job.max_batch_bytes,
+                    "staged_bytes": job.staged_bytes,
                     "status": job.status,
                     "staging_cleared": job.staging_cleared,
                     "items": [
@@ -159,7 +175,10 @@ def list_batches(
             )
     return {
         "pending_queue_count": pending_count,
-        "batch_threshold": 5,
+        "actionable_pending_count": actionable_count,
+        "missing_url_pending_count": missing_url_count,
+        "staging_used_bytes": st.total_bytes,
+        "max_batch_bytes": DEFAULT_MAX_BATCH_BYTES,
         "batches": batches_out,
     }
 
@@ -187,17 +206,30 @@ def trigger_batch(
         if payload.dataset_ids is None:
             pending_rows = list(
                 session.exec(
-                    select(Dataset).where(Dataset.status == "pending").order_by(Dataset.dataset_id).limit(5)
+                    select(Dataset)
+                    .where(Dataset.status == "pending", Dataset.access_url != "")
+                    .order_by(Dataset.dataset_id)
+                    .limit(50)
                 ).all()
             )
             target_ids = [d.dataset_id for d in pending_rows if d.dataset_id is not None]
+            if not target_ids:
+                total_pending = len(list(session.exec(select(Dataset).where(Dataset.status == "pending")).all()))
+                if total_pending > 0:
+                    raise ValidationProblem(
+                        detail=(
+                            f"当前共有 {total_pending} 份待下载数据集，但均缺失原始下载链接（manual_or_unknown），"
+                            "请先在详情页编辑补全链接或通过人工入库提交链接后再启动批次。"
+                        ),
+                        errors=[{"loc": ["body", "dataset_ids"], "msg": "no pending datasets with access_url"}],
+                    )
         else:
             target_ids = list(payload.dataset_ids)
 
-        if not target_ids or len(target_ids) > 5:
+        if not target_ids:
             raise ValidationProblem(
-                detail=f"单批次数据集数量必须在 1~5 之间，当前为 {len(target_ids)}。",
-                errors=[{"loc": ["body", "dataset_ids"], "msg": "must contain 1 to 5 dataset IDs"}],
+                detail="批次待下载数据集列表不能为空（至少需要 1 份含有效链接的数据集）。",
+                errors=[{"loc": ["body", "dataset_ids"], "msg": "must contain at least 1 dataset ID"}],
             )
 
         missing_ids = [ds_id for ds_id in target_ids if session.get(Dataset, ds_id) is None]
@@ -216,6 +248,8 @@ def trigger_batch(
                     batch_id=batch_id,
                     thread_id=thread_id,
                     target_size=len(target_ids),
+                    max_batch_bytes=payload.max_batch_bytes,
+                    staged_bytes=0,
                     status="planning",
                     staging_cleared=False,
                 )
@@ -232,6 +266,7 @@ def trigger_batch(
         staging,
         request.app.state.workspace_dir,
         request.app.state.proxy_cfg,
+        payload.max_batch_bytes,
         getattr(request.app.state, "openlist_root", "/ts_dataset_mirror"),
         getattr(request.app.state, "pipeline_logs", None),
         getattr(request.app.state, "pipeline_state", None),
@@ -241,6 +276,7 @@ def trigger_batch(
         "thread_id": thread_id,
         "status": "accepted",
         "dataset_ids": target_ids,
+        "max_batch_bytes": payload.max_batch_bytes,
     }
 
 

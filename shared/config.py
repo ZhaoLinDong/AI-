@@ -10,6 +10,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlmodel import Session
 
 
+DEFAULT_MAX_BATCH_BYTES = 80 * 1024 * 1024 * 1024  # 80 GiB
+DEFAULT_BUILDER_PYTHON = r"D:\conda_envs\ts_builder\python.exe"
+
+
 class MissingConfigError(ValueError):
     pass
 
@@ -45,6 +49,8 @@ class AppSettings(BaseSettings):
     llm_model: str = "deepseek-chat"
     llm_use_proxy: bool = False
     workspace_dir: Path = Path("workspace_data")
+    max_batch_bytes: int = DEFAULT_MAX_BATCH_BYTES
+    builder_python: str = DEFAULT_BUILDER_PYTHON
 
 
 class ProxyConfigService:

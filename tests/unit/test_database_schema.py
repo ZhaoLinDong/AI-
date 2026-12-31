@@ -53,7 +53,8 @@ TABLE_NULLABILITY_SPEC: dict[str, dict[str, bool]] = {
         "alias_id": False, "dataset_id": False, "alias_name": False, "normalized_alias": False,
     },
     "batch_jobs": {
-        "batch_id": False, "thread_id": False, "target_size": False, "status": False,
+        "batch_id": False, "thread_id": False, "target_size": False,
+        "max_batch_bytes": False, "staged_bytes": False, "status": False,
         "staging_cleared": False, "created_at": False, "finished_at": True,
     },
     "batch_items": {

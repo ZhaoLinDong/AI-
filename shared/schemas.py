@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 AcquisitionType = Literal["direct_download", "code_build", "manual_or_unknown"]
 DatasetStatus = Literal["pending", "running", "downloaded", "failed"]
-DownloadTool = Literal["httpx", "gdown", "huggingface_hub", "gitpython"]
+DownloadTool = Literal["httpx", "datahugger", "gdown", "huggingface_hub", "gitpython"]
 StandardTsDomain = Literal[
     "能源与电力",
     "智能交通",
@@ -84,7 +84,7 @@ class BatchTaskPlanItem(BaseModel):
 
 class BatchExecutionPlan(BaseModel):
     batch_id: str
-    tasks: list[BatchTaskPlanItem] = Field(..., min_length=1, max_length=5)
+    tasks: list[BatchTaskPlanItem] = Field(..., min_length=1)
 
 
 class BuildCommandPlan(BaseModel):

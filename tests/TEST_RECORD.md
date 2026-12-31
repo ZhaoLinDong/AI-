@@ -1,19 +1,19 @@
 # TS-MIRROR 测试执行记录与缺陷分析总账（ISO/IEC/IEEE 29119-3 / 29119-4）
 
 > **遵循标准**：ISO/IEC/IEEE 29119-2（测试过程）、29119-3（测试文档与日志）、29119-4（测试设计技术：`EP` 等价类 / `BVA` 边界值 / `DT` 判定表 / `ST` 状态转换 / `EG` 错误推测）+ 强制「五类考查项（正常输入 / 信息缺失 / 信息矛盾 / 异常输出 / 服务超时）」。
-> **执行汇总（Phase 0 ~ Phase 7 · 全项目交付终审）**：共执行 **584 条** 离线自动化用例（另含 1 条 `@pytest.mark.live_llm` 真网冒烟钩子按规范默认跳过），**584 Passed / 0 Failed**（`pytest tests/unit tests/integration -m "not live_llm"`，零警告，耗时 74.28s）。
+> **执行汇总（Phase 0 ~ Phase 8 · v2.0 80 GB 动态容量与学术落地页解析升级终审）**：共执行 **612 条** 离线自动化用例（另含 1 条 `@pytest.mark.live_llm` 真网冒烟钩子按规范默认跳过），**612 Passed / 0 Failed**（`pytest tests/unit tests/integration -m "not live_llm"`，零警告，耗时 199.17s）。
 
 ## 1. 模块复杂度定级与实际用例数对照表
 
 | 任务点 | 测试模块 | 业务复杂度与高风险定级 | 目标基线 | 实测执行用例数 | 覆盖的 29119-4 技术 | 结论 |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
 | **T0.1** | `tests/unit/test_rfc9457_errors.py` | 普通接口 + 核心异常基础设施 | 15–30 | **30** | `EP / BVA / DT / EG` | Pass |
-| **T0.2** | `tests/unit/test_normalizer_and_schemas.py` | 中等模块 + 核心高风险契约 (+30–50%) | 15–45+ | **91** | `EP / BVA / DT / EG` | Pass |
+| **T0.2** | `tests/unit/test_normalizer_and_schemas.py` | 中等模块 + 核心高风险契约 (+30–50%) | 15–45+ | **92** | `EP / BVA / DT / EG` | Pass |
 | **T0.3** | `tests/unit/test_database_schema.py` | 中等模块 + 数据一致性/级联删除 (+30–50%) | 15–45 | **32** | `EP / BVA / DT / ST / EG` | Pass |
 | **T0.4** | `tests/unit/test_openlist_and_proxy.py` | 中等功能模块（代理 + 网关适配） | 10–30 | **27** | `EP / BVA / DT / ST / EG` | Pass |
 | **T1.1** | `tests/integration/test_doc_sync_render.py` | 中等模块 + 核心单源数据一致性 (+30–50%) | 15–45 | **24** | `EP / BVA / DT / ST / EG` | Pass |
 | **T1.2** | `tests/integration/test_anti_tearing_sync.py` | 中等模块 + 数据删除与防撕裂 (+30–50%) | 15–45 | **23** | `EP / BVA / DT / ST / EG` | Pass |
-| **T2.1** | `tests/unit/test_paper_fetcher_en.py` | 中等模块 + 预印本过滤/去重质量 (+30%) | 15–40 | **30** | `EP / BVA / DT / ST / EG` | Pass |
+| **T2.1** | `tests/unit/test_paper_fetcher_en.py` | 中等模块 + 预印本过滤/去重/401 免费页码回退 (+30%) | 15–40 | **32** | `EP / BVA / DT / ST / EG` | Pass |
 | **T2.2** | `tests/unit/test_paper_fetcher_cn_and_import.py` | 中等功能模块（中文直连/arXiv/导入） | 10–30 | **19** | `EP / BVA / DT / ST / EG` | Pass |
 | **T2.3** | `tests/unit/test_pdf_verify_and_parse.py` | 中等功能模块（PDF 验真与解析） | 10–30 | **17** | `EP / BVA / DT / ST / EG` | Pass |
 | **T2.4** | `tests/unit/test_section_splitter.py` | 中等功能模块（章节白名单与预算裁剪） | 10–30 | **15** | `EP / BVA / DT / EG` | Pass |
@@ -31,11 +31,14 @@
 | **T6.2** | `tests/integration/test_web_home_ui.py` | 中等功能模块（离线主题基座 + 首屏与 12 域检索） | 10–25 | **11** | `EP / BVA / DT / ST / EG` | Pass |
 | **T6.3** | `tests/integration/test_web_detail_ui.py` | 中等功能模块（详情全页 + 4 子 Tab + Markdown 消毒） | 10–25 | **12** | `EP / BVA / DT / ST / EG` | Pass |
 | **T6.4** | `tests/integration/test_web_intake_ui.py` | 中等功能模块（3 通道人工入库 + PDF 挖掘预览） | 8–20 | **8** | `EP / DT / ST / EG` | Pass |
-| **T6.5** | `tests/integration/test_web_pipeline_and_settings_ui.py` | 中等/复杂监控与双栏设置（DAG + 折叠日志 + SSE） | 12–25 | **15** | `EP / DT / ST / EG` | Pass |
+| **T6.5** | `tests/integration/test_web_pipeline_and_settings_ui.py` | 中等/复杂监控与双栏设置（DAG + 折叠日志 + SSE + 实时轮询） | 12–25 | **18** | `EP / DT / ST / EG` | Pass |
 | **T7.1** | `tests/integration/test_lab_catalog_api.py` | 中等模块 + 离线只读一致性与缓存降级高风险 | 10–25 | **13** | `EP / BVA / DT / ST / EG` | Pass |
 | **T7.2** | `tests/integration/test_lab_pull_service.py` | 中等模块 + 文件完整性校验与原子落盘高风险 | 10–25 | **10** | `EP / DT / ST / EG` | Pass |
 | **T7.3** | `tests/integration/test_e2e_golden_and_security_gate.py` | 全链路三端解耦 E2E + 15 篇黄金集 + AC-7 安全审计 | 4–10 | **4** (+1 `live_llm`) | `EP / DT / ST / EG` | Pass |
-| **合计** | **Phase 0 ~ Phase 7（28 模块 · 全量交付）** | — | — | **584** | **全 5 类技术覆盖** | **100% Pass** |
+| **T8.1** | `tests/unit/test_landing_resolver_and_capacity.py` | 中等模块 + 学术落地页解析/`datahugger`/容量流控/`ts_builder` | 10–25 | **13** | `EP / BVA / DT / ST / EG` | Pass |
+| **T8.2** | `tests/integration/test_capacity_batch_engine.py` | 复杂状态机 + 80 GB 动态容量切批与溢出延后强同步高风险 | 7–20 | **7** | `EP / BVA / DT / ST / EG` | Pass |
+| **T8.3** | `tests/integration/test_web_pipeline_and_settings_ui.py` | UI 集成增量（80 GB 暂存容量仪表盘 + `probe_capacity` + `ts_builder`） | 2–5 | **2** | `EP` | Pass |
+| **合计** | **Phase 0 ~ Phase 8（30 模块 · v2.0 升级交付）** | — | — | **612** | **全 5 类技术覆盖** | **100% Pass** |
 
 ---
 
@@ -235,3 +238,13 @@
 | T7.3 | `TC-T73-EP-001/002` | 2 | `EP/DT` | 三端 E2E / 黄金集 | 完整模拟本机 5 份批次（双分支 + 1 失败 3 次强同步）→清空暂存→AI 补全→**关闭本机数据库**→实验室独立差集/检索/SHA256 原子落盘；15 篇中英文顶会顶刊黄金集离线切分与 URL 零幻觉校验 | 端到端离线解耦与 15 篇黄金集 100% 达标 | 2/2 通过 | Pass | E2E 中 `enricher` 实测检出模拟检索词多领域冲突并前置提示，验证了冲突检测链路有效 |
 | T7.3 | `TC-T73-EG-001` | 1 | `EG` | 安全门禁 AC-7 | 审计 `AppSettings`、`run_pc.ps1`、`run_lab.sh` 与全库源码：默认端口回环绑定 `127.0.0.1`、零 `0.0.0.0`、零硬编码凭据、零残留 0 字节业务 Python 文件 | AC-7 全项安全与完整性门禁通过 | 通过 | Pass | 无缺陷 |
 | T7.3 | `TC-T73-ST-001` | 1 | `ST` | 服务超时 | 模拟范围：三端共享网盘桩强制读超时，不涉外网 | 实验室端凭本地有效只读缓存持续提供清单查询不中断 | 通过 | Pass | 无缺陷 |
+| T8.1 | `TC-T81-EP-001~004` | 4 | `EP` | 正常输入 | `datahugger` 拉取 Zenodo 落地页；UCI `/static/public/<id>/*.zip` 自动提链与 DOI 302 跳转解析；`probe_remote_size` 解析 `Content-Length` 与 Zenodo API 文件体积；`code_build` 优先提取 `README.md` 成品链或调用 `D:\conda_envs\ts_builder\python.exe` 执行构建脚本 | 4/4 全链路拉取与构建精准通过，零伪装 HTML 落盘 | 4/4 通过 | Pass | 调试期修复 3 项真实问题：① `respx` 测试补全真实 302 重定向链；② Windows AppContainer 沙箱下对外部 `ts_builder` 遇 `PermissionError` 回退 `sys.executable`；③ 惰性导入 `datahugger` 并在 `pyproject.toml` 过滤三方 `jsonpath_ng` 弃用警告实现 0 Warnings |
+| T8.1 | `TC-T81-EP-005/BVA-001` | 2 | `EP/BVA` | 信息缺失/边界 | 上游无 `Content-Length` 时体积探测如实返回 `None`；流式下载精确放行 `== max_bytes`、超 1 字节即刻中止 | 绝不捏造体积；临界 `max_bytes` 边界精确放行/熔断 | 2/2 通过 | Pass | 无缺陷 |
+| T8.1 | `TC-T81-DT-001/002` | 3 | `DT` | 信息矛盾 | `physionet.org` 实名医学库前置拦截（直链与 `probe_remote_size` 双拦截）；单份实测体积突破 `max_bytes` 抛 `CapacityOverflowError` 并清 `.part` | 零浪费下载带宽、不将版本号 `2.0` 误判为非法后缀 | 3/3 精准拦截 | Pass | 无缺陷 |
+| T8.1 | `TC-T81-EG-001/002` | 2 | `EG` | 异常输出 | HTML 落地页无有效数据链接且 `datahugger` 抛异常；`datahugger` 返回空产出目录 | 均抛出结构化 `AcquireError` 且清理残片 | 2/2 通过 | Pass | 无缺陷 |
+| T8.1 | `TC-T81-ST-001/002` | 2 | `ST` | 服务超时 | 模拟范围：`respx` 模拟 `HEAD` 探测超时、`datahugger` 注入桩模拟超时，不访问公网 | `probe_remote_size` 超时优雅降级返回 `estimated_bytes=None`；下载超时安全报错无脏残片 | 2/2 通过 | Pass | 无缺陷 |
+| T8.2 | `TC-T82-BVA-001/EP-001/002` | 3 | `BVA/EP` | 正常输入 | `400B + 450B <= 1000B` 装入本批整批推送网盘，第 3 份 `300B` 溢出延后保持 `pending` 留待下一批且零下载；队总和未满 80 GB 队空自动整批推送；取消 5 份硬上限支持 6 份小数据集同批处理 | 3/3 动态容量切批、延后留存与队空自动推送均精准命中，且 `BATCH_JOBS` 持久化记录 `max_batch_bytes` / `staged_bytes` | 3/3 通过 | Pass | Red 期 `run_batch` 缺 `max_batch_bytes`/`size_prober` 全部失败；设计阶段前置识别“末项失败导致已暂存项漏推”与“离线自定义下载桩不应发真实 `HEAD`”两项关键架构隐患并一次写对，实现后 59/59 一次全绿 |
+| T8.2 | `TC-T82-EP-003` | 1 | `EP` | 信息缺失 | 探测返回 `estimated_bytes=None` 时按实测落盘字节累加：第 1 份 `700B` 装入，第 2 份 `400B` 触发超限清理暂存延后至下一批并推送第 1 份 | 未知体积仍严格受 80 GB 容量门控保护 | 通过 | Pass | 无缺陷 |
+| T8.2 | `TC-T82-DT-001` | 1 | `DT` | 信息矛盾 | 同批次混入单份超上限（`2000B > 1000B`）、PhysioNet 受限站与正常项 `200B` | 前两项免重试直接记入 `FAILURE_LOGS`（杜绝无限延后死循环），正常项照常推送成功 | 通过 | Pass | 无缺陷 |
+| T8.2 | `TC-T82-EG-ST-001/EP-004` | 2 | `EG/ST/EP` | 异常/超时/API | 模拟范围：`FakeStorageAdapter` 模拟整批推送 1 份持续失败 + 1 份瞬时超时后恢复，不涉真实网盘；`POST /api/batches/trigger` 与 `GET /api/batches` 返回 80 GiB 上限及全量可下载队 | 失败项隔离记账不丢失成功项，瞬时超时重试恢复；API 自动选全部 6 份带链项 | 2/2 通过 | Pass | 同步在 `pc_app/db.py` `init_db()` 补齐旧 SQLite 自动 `ALTER TABLE` 补列迁移，确保历史 `mirror.db` 零数据损失升级 |
+| T8.3 | `TC-T83-EP-001/002` | 2 | `EP` | UI 集成 | `GET /api/pipeline/state`、`/pipeline`、`/`、`/api/settings` 与 `/settings` 渲染 80.00 GB 暂存容量仪表盘、`probe_capacity` 拓扑节点与 `ts_builder` 解释器路径 | 2/2 前端页面与轮询 API 字段 100% 对齐 v2.0 规范 | 2/2 通过 | Pass | Red 期因缺 `staging_used_bytes`/`max_batch_bytes`/`builder_python` 失败，实现后全绿 |

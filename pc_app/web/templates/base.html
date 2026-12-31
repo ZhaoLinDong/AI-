@@ -46,19 +46,34 @@
   </main>
 
   <script>
-    window.tsToast = function (message, isError) {
+    window.tsToast = function (message, variant) {
       var box = document.getElementById("ts-toast-box");
       if (!box) return;
       box.textContent = message;
-      box.className = isError ? "ts-toast ts-toast--err" : "ts-toast";
+      if (variant === true || variant === "err") {
+        box.className = "ts-toast ts-toast--err";
+      } else if (variant === "info") {
+        box.className = "ts-toast ts-toast--info";
+      } else {
+        box.className = "ts-toast";
+      }
       box.style.display = "block";
       clearTimeout(window._tsToastTimer);
-      window._tsToastTimer = setTimeout(function () {
-        box.style.display = "none";
-      }, 4500);
+      if (variant !== "info") {
+        window._tsToastTimer = setTimeout(function () {
+          box.style.display = "none";
+        }, 5000);
+      }
     };
 
-    window.tsPostJson = function (url, payload, successFormatter) {
+    window.tsPostJson = function (url, payload, successFormatter, triggerBtn) {
+      var btn = triggerBtn || (window.event && window.event.currentTarget && window.event.currentTarget.tagName === "BUTTON" ? window.event.currentTarget : null);
+      var origText = btn ? btn.textContent : "";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "执行中...";
+      }
+      window.tsToast("正在处理请求，请稍候...", "info");
       return fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -66,16 +81,21 @@
       }).then(function (resp) {
         return resp.json().catch(function () { return {}; }).then(function (data) {
           if (!resp.ok) {
-            window.tsToast((data && (data.detail || data.title)) || ("请求失败 HTTP " + resp.status), true);
+            window.tsToast((data && (data.detail || data.title)) || ("请求失败 HTTP " + resp.status), "err");
             return null;
           }
           var msg = typeof successFormatter === "function" ? successFormatter(data) : "操作已执行成功";
-          window.tsToast(msg, false);
+          window.tsToast(msg, "ok");
           return data;
         });
       }).catch(function (err) {
-        window.tsToast("网络请求异常：" + err, true);
+        window.tsToast("网络请求异常：" + err, "err");
         return null;
+      }).finally(function () {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = origText;
+        }
       });
     };
 

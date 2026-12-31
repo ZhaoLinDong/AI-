@@ -32,6 +32,7 @@ from pc_app.pipeline.pdf_processor import (
     extract_sections,
     verify_pdf_file,
 )
+from shared.config import DEFAULT_MAX_BATCH_BYTES
 from shared.errors import (
     InvalidPdfProblem,
     ResourceNotFoundProblem,
@@ -282,9 +283,9 @@ def _run_fetch_job(
                 _append_log(
                     pipeline_logs,
                     "OK",
-                    f"提取完成《{short_title}》：新增 {inserted_cnt} 份（{', '.join(new_names) or '无'}），跳过重复 {len(dedup.skipped_existing_names)} 份，待下载队列 {dedup.pending_total}/5",
+                    f"提取完成《{short_title}》：新增 {inserted_cnt} 份（{', '.join(new_names) or '无'}），跳过重复 {len(dedup.skipped_existing_names)} 份，待下载队列 {dedup.pending_total} 份",
                 )
-                if dedup.should_trigger_batch:
+                if inserted_cnt > 0:
                     should_trigger_batch = True
             except Exception as exc:
                 paper_row.status = "failed"
@@ -307,40 +308,50 @@ def _run_fetch_job(
             update_pipeline_state(
                 pipeline_state,
                 active_stage="batch_sync",
-                detail="⑥ 待下载队列已满 5 份，正在启动 LangGraph 批次执行...",
+                detail="⑥ 正在启动 80 GB 动态容量批次下载与 SVIP 推送...",
             )
             st = get_staging_status(resolved_staging, db=session)
             if not st.is_empty:
                 _append_log(
                     pipeline_logs,
                     "WARN",
-                    f"待下载队列已满 5 份，但暂存目录非空（残留 {len(st.remaining_entries)} 项），请清空暂存后启动批次。",
+                    f"暂存目录非空（残留 {len(st.remaining_entries)} 项），请清空暂存后启动 80 GB 动态批次。",
                 )
             else:
                 pending_rows = list(
                     session.exec(
-                        select(Dataset).where(Dataset.status == "pending").order_by(Dataset.dataset_id).limit(5)
+                        select(Dataset)
+                        .where(Dataset.status == "pending", Dataset.access_url != "")
+                        .order_by(Dataset.dataset_id)
+                        .limit(50)
                     ).all()
                 )
                 target_ids = [d.dataset_id for d in pending_rows if d.dataset_id is not None]
-                if len(target_ids) >= 5:
+                if target_ids:
                     batch_id = f"batch_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
                     session.add(
                         BatchJob(
                             batch_id=batch_id,
                             thread_id=f"lg_{batch_id}",
                             target_size=len(target_ids),
+                            max_batch_bytes=DEFAULT_MAX_BATCH_BYTES,
+                            staged_bytes=0,
                             status="planning",
                             staging_cleared=False,
                         )
                     )
                     session.commit()
-                    _append_log(pipeline_logs, "INFO", f"待下载队列已满 5 份，自动启动 LangGraph 批次 {batch_id}...")
+                    _append_log(
+                        pipeline_logs,
+                        "INFO",
+                        f"已选中 {len(target_ids)} 份含链接待下载数据集，自动启动 80 GB 动态容量批次 {batch_id}...",
+                    )
 
                     def _on_batch_stage(node_id: str, st_kind: str, msg: str) -> None:
                         if st_kind == "active":
                             update_pipeline_state(pipeline_state, active_stage=node_id, detail=msg)
-                            _append_log(pipeline_logs, "INFO", f"[DAG:{node_id}] {msg}")
+                            _log_msg = f"[DAG:{node_id}] {msg}"
+                            _append_log(pipeline_logs, "INFO", _log_msg)
                         elif st_kind == "completed":
                             update_pipeline_state(pipeline_state, completed=node_id, detail=msg)
                         elif st_kind == "failed":
@@ -358,6 +369,7 @@ def _run_fetch_job(
                             local_docs_dir=docs_dir,
                             checkpoint_db_path=resolved_ws / "db" / "checkpoints.sqlite",
                             proxy_cfg=proxy_cfg,
+                            max_batch_bytes=DEFAULT_MAX_BATCH_BYTES,
                             remote_root=openlist_root,
                             on_stage=_on_batch_stage,
                         )
@@ -365,21 +377,31 @@ def _run_fetch_job(
                         _append_log(
                             pipeline_logs,
                             "OK",
-                            f"批次 {batch_id} 执行完成（status={summary.status}，成功 {len(summary.succeeded_ids)}，失败 {len(summary.failed_ids)}），请清空暂存目录以放行下一批。",
+                            f"批次 {batch_id} 执行完成（status={summary.status}，成功 {len(summary.succeeded_ids)}，失败 {len(summary.failed_ids)}，延后 {len(summary.deferred_ids)}），请清空暂存目录以放行下一批。",
                         )
                     except Exception as exc:
+                        job_row = session.get(BatchJob, batch_id)
+                        if job_row is not None and job_row.status == "planning":
+                            job_row.status = "paused_cleanup"
+                            session.commit()
                         update_pipeline_state(pipeline_state, failed="batch_sync")
                         _append_log(pipeline_logs, "ERROR", f"批次 {batch_id} 执行异常：{exc}")
+                else:
+                    _append_log(
+                        pipeline_logs,
+                        "INFO",
+                        "当前无含有效下载链接的待下载数据集（缺链条目已登记清单待补全），暂不启动批次。",
+                    )
         elif total_new_datasets > 0:
             update_pipeline_state(pipeline_state, completed="batch_sync")
 
         pending_now = len(list(session.exec(select(Dataset).where(Dataset.status == "pending")).all()))
-        _append_log(pipeline_logs, "INFO", f"本轮自动论文采集与 AI 挖掘任务已结束（新增 {total_new_datasets} 份，待下载队列 {pending_now}/5）。")
+        _append_log(pipeline_logs, "INFO", f"本轮自动论文采集与 AI 挖掘任务已结束（新增 {total_new_datasets} 份，待下载队列 {pending_now} 份）。")
         update_pipeline_state(
             pipeline_state,
             running=False,
             active_stage=None,
-            detail=f"本轮完成：新增 {total_new_datasets} 份数据集（当前待下载队列 {pending_now}/5）",
+            detail=f"本轮完成：新增 {total_new_datasets} 份数据集（当前待下载队列 {pending_now} 份）",
         )
 
 

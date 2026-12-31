@@ -122,6 +122,7 @@ def test_tc_t02_ep_004_all_12_standard_ts_domains_accepted(domain: str) -> None:
     ("branch_type", "download_tool"),
     [
         ("direct_download", "httpx"),
+        ("direct_download", "datahugger"),
         ("direct_download", "gdown"),
         ("direct_download", "huggingface_hub"),
         ("code_build", "gitpython"),
@@ -215,17 +216,21 @@ def test_tc_t02_bva_003_enrichment_summary_length_boundaries(length: int, should
             DatasetEnrichment(dataset_id=1, domain="能源与电力", summary=summary)
 
 
-@pytest.mark.parametrize(("count", "should_pass"), [(0, False), (1, True), (5, True), (6, False)])
-def test_tc_t02_bva_004_batch_and_build_list_count_boundaries(count: int, should_pass: bool) -> None:
-    """TC-T02-BVA-004 [BVA/异常输出] 满 5 份批次任务数与构建命令数临界值 0/1/5/6 验证。"""
+@pytest.mark.parametrize(("count", "batch_pass", "build_pass"), [(0, False, False), (1, True, True), (5, True, True), (6, True, False)])
+def test_tc_t02_bva_004_batch_and_build_list_count_boundaries(
+    count: int, batch_pass: bool, build_pass: bool
+) -> None:
+    """TC-T02-BVA-004 [BVA/异常输出] 动态容量批次任务数 (>=1) 与构建命令数 (1~5) 临界值验证。"""
     tasks = [BatchTaskPlanItem(**_sample_task(i + 1)) for i in range(count)]
     commands = [f"python step_{i}.py" for i in range(count)]
-    if should_pass:
+    if batch_pass:
         assert len(BatchExecutionPlan(batch_id="b1", tasks=tasks).tasks) == count
-        assert len(BuildCommandPlan(commands=commands, expected_output_relpath="out.csv").commands) == count
     else:
         with pytest.raises(ValidationError):
             BatchExecutionPlan(batch_id="b1", tasks=tasks)
+    if build_pass:
+        assert len(BuildCommandPlan(commands=commands, expected_output_relpath="out.csv").commands) == count
+    else:
         with pytest.raises(ValidationError):
             BuildCommandPlan(commands=commands, expected_output_relpath="out.csv")
 

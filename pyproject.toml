@@ -36,6 +36,7 @@ pipeline = [
     "langgraph>=0.2.50",
     "langgraph-checkpoint-sqlite>=2.0.0",
     "gdown>=5.2.0",
+    "datahugger>=0.13",
     "huggingface-hub>=0.26.0",
     "gitpython>=3.1.43",
     "ddgs>=7.0.0",
@@ -54,4 +55,7 @@ testpaths = ["tests"]
 pythonpath = ["."]
 markers = [
     "live_llm: 需要真实大模型与公网环境的黄金集回归测试（默认 TDD 跳过）",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning:datahugger.*",
 ]

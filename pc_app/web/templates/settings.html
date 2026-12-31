@@ -68,6 +68,14 @@
                 hx-post="/api/staging/cleanup" hx-swap="none">检空</button>
             </span>
           </div>
+          <div class="setting-row">
+            <span class="text-secondary">单批动态容量上限</span>
+            <code class="text-ok">80 GB（满 80 GB 溢出延后 / 队空自动推送）</code>
+          </div>
+          <div class="setting-row">
+            <span class="text-secondary">代码构建解释器</span>
+            <code style="font-size:12px;">{{ settings.builder_python }}</code>
+          </div>
         </div>
       </section>
 

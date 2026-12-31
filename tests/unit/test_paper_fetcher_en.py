@@ -382,3 +382,19 @@ def test_tc_t21_st_002_persistent_timeout_never_advances_db_cursor() -> None:
         assert route.call_count == 3
         assert session.get(SyncCursor, "openalex_iclr").last_cursor == "old_cursor"
     engine.dispose()
+
+
+@respx.mock
+def test_tc_t21_st_003_openalex_401_cursor_auto_falls_back_to_free_page_paging() -> None:
+    """TC-T21-ST-003 [ST/免费层降级] OpenAlex 无 api_key 用 cursor 翻页返回 401 时，自动降级为免费 page=2 翻页并推进 page:3。"""
+    route = respx.get("https://api.openalex.org/works").mock(
+        side_effect=[
+            httpx.Response(401, json={"error": "API key required for cursor paging"}),
+            httpx.Response(200, json={"meta": {"next_cursor": None}, "results": [_openalex_work()]}),
+        ]
+    )
+    res = fetch_papers("openalex_iclr", cursor="saved_base64_cursor", keywords=["time series"], proxy_cfg=PROXY, retry_wait_seconds=0.0)
+    assert route.call_count == 2
+    assert "page=2" in str(route.calls[1].request.url)
+    assert len(res.papers) == 1
+    assert res.next_cursor == "page:3"

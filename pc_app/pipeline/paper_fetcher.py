@@ -463,14 +463,39 @@ def fetch_papers(
             filters = ["type:article|conference-paper"]
             if spec.issn:
                 filters.append(f"primary_location.source.issn:{spec.issn}")
-            params: dict[str, Any] = {
+            base_params: dict[str, Any] = {
                 "search": query_str,
                 "filter": ",".join(filters),
-                "cursor": cursor or "*",
                 "per-page": 50,
             }
-            resp = _http_get_with_retry(client, "https://api.openalex.org/works", params, retry_wait_seconds=retry_wait_seconds)
+            page_mode_num: int | None = None
+            if cursor and cursor.startswith("page:"):
+                try:
+                    page_mode_num = max(1, int(cursor.split(":", 1)[1]))
+                except ValueError:
+                    page_mode_num = 1
+                params = {**base_params, "page": page_mode_num}
+            else:
+                params = {**base_params, "cursor": cursor or "*"}
+
+            try:
+                resp = _http_get_with_retry(client, "https://api.openalex.org/works", params, retry_wait_seconds=retry_wait_seconds)
+            except PaperFetchError as exc:
+                if "HTTP 401" in str(exc) and page_mode_num is None and cursor and cursor != "*":
+                    # OpenAlex 免费层不允许无 api_key 时用 cursor 翻页，自动降级为免费 page=2 翻页
+                    page_mode_num = 2
+                    resp = _http_get_with_retry(
+                        client,
+                        "https://api.openalex.org/works",
+                        {**base_params, "page": page_mode_num},
+                        retry_wait_seconds=retry_wait_seconds,
+                    )
+                else:
+                    raise
+
             candidates, skipped_pre, errors, next_cursor = _parse_openalex(spec, _parse_json(resp))
+            if page_mode_num is not None:
+                next_cursor = f"page:{page_mode_num + 1}" if candidates else None
         elif spec.provider == "openreview":
             params = {"invitation": f"{spec.venue_query}/-/Submission", "content.title": query_str}
             resp = _http_get_with_retry(client, "https://api2.openreview.net/notes", params, retry_wait_seconds=retry_wait_seconds)

@@ -165,8 +165,9 @@ def test_tc_t45_ep_002_staging_batches_and_failures_http_endpoints_end_to_end(en
     b_resp = client.get("/api/batches?limit=10")
     assert b_resp.status_code == 200
     b_body = b_resp.json()
-    assert b_body["batch_threshold"] == 5
+    assert b_body["max_batch_bytes"] == 80 * 1024 * 1024 * 1024
     assert b_body["pending_queue_count"] == 5
+    assert b_body["actionable_pending_count"] == 5
     assert len(b_body["batches"]) >= 2
     prev_batch = next(b for b in b_body["batches"] if b["batch_id"] == "batch_prev")
     assert prev_batch["status"] == "completed"
@@ -197,14 +198,14 @@ def test_tc_t45_bva_001_cleanup_on_already_empty_directory_is_idempotent(env: di
     ("payload", "expected_status"),
     [
         ({"dataset_ids": []}, 422),
-        ({"dataset_ids": [1, 2, 3, 4, 5, 6]}, 422),
+        ({"dataset_ids": [1], "max_batch_bytes": 0}, 422),
         ({"dataset_ids": [99999]}, 404),
     ],
 )
 def test_tc_t45_bva_002_trigger_batch_boundary_validation(
     env: dict[str, Any], payload: dict[str, Any], expected_status: int
 ) -> None:
-    """TC-T45-BVA-002 [BVA/边界] 触发批次输入 0 项、>5 项或不存在 ID 按 RFC 9457 准确返回 422 / 404。"""
+    """TC-T45-BVA-002 [BVA/边界] 触发批次输入 0 项、非法容量上限 0 或不存在 ID 按 RFC 9457 准确返回 422 / 404。"""
     client: TestClient = env["client"]
     resp = client.post("/api/batches/trigger", json=payload)
     assert resp.status_code == expected_status

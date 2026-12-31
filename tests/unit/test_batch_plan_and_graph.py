@@ -161,9 +161,9 @@ def test_tc_t41_ep_002_langgraph_exports_dagre_compatible_nodes_and_edges() -> N
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(("count", "should_pass"), [(0, False), (1, True), (5, True), (6, False)])
+@pytest.mark.parametrize(("count", "should_pass"), [(0, False), (1, True), (5, True), (6, True)])
 def test_tc_t41_bva_001_batch_dataset_count_boundaries(count: int, should_pass: bool) -> None:
-    """TC-T41-BVA-001 [BVA/边界] 批次输入数量 0/1/5/6 精确放行 1~5，拒绝 0 与 >5。"""
+    """TC-T41-BVA-001 [BVA/边界] 动态容量模式下批次输入数量 0 拒绝，1/5/6 份均放行规划。"""
     datasets = [_ds(i + 1, f"d{i+1}", f"D{i+1}") for i in range(count)]
     tasks_payload = {
         "batch_id": "b_bva",

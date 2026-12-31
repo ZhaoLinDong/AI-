@@ -491,6 +491,12 @@ body {
   color: #FF6B6B;
 }
 
+.ts-toast--info {
+  border-color: #5B9CA9;
+  background-color: #243A42;
+  color: #FFFFFF;
+}
+
 .cards-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);

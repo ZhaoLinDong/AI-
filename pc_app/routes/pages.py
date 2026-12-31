@@ -41,7 +41,7 @@ from pc_app.routes.settings import (
     collect_health_status,
     get_settings_endpoint,
 )
-from shared.config import HttpClientFactory, ProxyConfig, ProxyConfigService
+from shared.config import DEFAULT_MAX_BATCH_BYTES, HttpClientFactory, ProxyConfig, ProxyConfigService
 from shared.errors import ResourceNotFoundProblem
 from shared.normalizer import normalize_name
 from shared.openlist_client import StorageError
@@ -372,7 +372,7 @@ async def intake_pdf_partial(
         request,
         preview_items=preview_rows,
         json_preview=extraction.model_dump_json(indent=2),
-        notice=f"PDF 挖掘完成：新增 {len(dedup.inserted_dataset_ids)} 条，跳过重复 {len(dedup.skipped_existing_names)} 条（待下载队列 {dedup.pending_total}/5）。",
+        notice=f"PDF 挖掘完成：新增 {len(dedup.inserted_dataset_ids)} 条，跳过重复 {len(dedup.skipped_existing_names)} 条（待下载队列 {dedup.pending_total} 份）。",
     )
 
 
@@ -493,7 +493,10 @@ def intake_manual_partial(
 def pipeline_page(request: Request) -> HTMLResponse:
     dag_data = export_graph_dag_json(build_batch_graph())
     with Session(request.app.state.engine) as session:
-        pending_count = len(list(session.exec(select(Dataset).where(Dataset.status == "pending")).all()))
+        all_pending = list(session.exec(select(Dataset).where(Dataset.status == "pending")).all())
+        pending_count = len(all_pending)
+        actionable_pending_count = sum(1 for d in all_pending if (d.access_url or "").strip())
+        missing_url_pending_count = pending_count - actionable_pending_count
         fetched_papers_count = len(list(session.exec(select(Paper).where(Paper.status == "fetched")).all()))
         staging = get_staging_status(request.app.state.staging_dir, db=session)
         latest_batch = session.exec(select(BatchJob).order_by(BatchJob.created_at.desc())).first()
@@ -530,6 +533,9 @@ def pipeline_page(request: Request) -> HTMLResponse:
                 }
 
     health = collect_health_status(request)
+    staging_used_gb = round(staging.total_bytes / (1024**3), 2)
+    max_batch_gb = round(DEFAULT_MAX_BATCH_BYTES / (1024**3), 2)
+    capacity_pct = min(round(staging.total_bytes * 100.0 / DEFAULT_MAX_BATCH_BYTES, 1), 100.0)
     return templates.TemplateResponse(
         request,
         "pipeline.html",
@@ -538,8 +544,14 @@ def pipeline_page(request: Request) -> HTMLResponse:
             "dag_data": dag_data,
             "graph_json_str": json.dumps(dag_data, ensure_ascii=False),
             "pending_count": pending_count,
+            "actionable_pending_count": actionable_pending_count,
+            "missing_url_pending_count": missing_url_pending_count,
             "fetched_papers_count": fetched_papers_count,
             "staging": staging,
+            "staging_used_gb": staging_used_gb,
+            "max_batch_gb": max_batch_gb,
+            "max_batch_bytes": DEFAULT_MAX_BATCH_BYTES,
+            "capacity_pct": capacity_pct,
             "latest_batch": latest_batch,
             "latest_items": latest_items,
             "initial_log_ctx": initial_log_ctx,
@@ -552,13 +564,17 @@ def pipeline_page(request: Request) -> HTMLResponse:
 
 class ClearStalePipelineRequest(BaseModel):
     clear_fetched_papers: bool = False
+    reset_cursors: bool = True
 
 
 @router.get("/api/pipeline/state")
 def pipeline_live_state(request: Request) -> dict[str, Any]:
     state = getattr(request.app.state, "pipeline_state", create_pipeline_state())
     with Session(request.app.state.engine) as session:
-        pending_count = len(list(session.exec(select(Dataset).where(Dataset.status == "pending")).all()))
+        all_pending = list(session.exec(select(Dataset).where(Dataset.status == "pending")).all())
+        pending_count = len(all_pending)
+        actionable_pending_count = sum(1 for d in all_pending if (d.access_url or "").strip())
+        missing_url_pending_count = pending_count - actionable_pending_count
         fetched_papers_count = len(list(session.exec(select(Paper).where(Paper.status == "fetched")).all()))
         staging = get_staging_status(request.app.state.staging_dir, db=session)
         latest_batch = session.exec(select(BatchJob).order_by(BatchJob.created_at.desc())).first()
@@ -570,8 +586,12 @@ def pipeline_live_state(request: Request) -> dict[str, Any]:
         "current_detail": str(state.get("current_detail") or ""),
         "updated_at": str(state.get("updated_at") or ""),
         "pending_count": pending_count,
+        "actionable_pending_count": actionable_pending_count,
+        "missing_url_pending_count": missing_url_pending_count,
         "fetched_papers_count": fetched_papers_count,
         "staging_empty": staging.is_empty,
+        "staging_used_bytes": staging.total_bytes,
+        "max_batch_bytes": DEFAULT_MAX_BATCH_BYTES,
         "latest_batch_status": latest_batch.status if latest_batch is not None else "空闲等待",
         "llm_configured": request.app.state.ai_client is not None,
     }
@@ -583,8 +603,10 @@ def clear_stale_pipeline(
     payload: ClearStalePipelineRequest | None = Body(default=None),
 ) -> dict[str, Any]:
     clear_papers = bool(payload.clear_fetched_papers) if payload is not None else False
+    reset_cursors = bool(payload.reset_cursors) if payload is not None else True
     removed_batches = 0
     cleared_papers = 0
+    reset_cursor_count = 0
 
     with Session(request.app.state.engine) as session:
         stale_batches = list(session.exec(select(BatchJob).where(BatchJob.status == "planning")).all())
@@ -595,12 +617,20 @@ def clear_stale_pipeline(
             removed_batches += 1
 
         if clear_papers:
-            fetched_rows = list(session.exec(select(Paper).where(Paper.status == "fetched")).all())
+            fetched_rows = list(
+                session.exec(select(Paper).where(Paper.status.in_(["fetched", "failed", "skipped"]))).all()  # type: ignore[attr-defined]
+            )
             for p in fetched_rows:
                 session.delete(p)
                 cleared_papers += 1
 
-        if removed_batches or cleared_papers:
+        if reset_cursors:
+            for cur_row in session.exec(select(SyncCursor)).all():
+                if cur_row.last_cursor is not None:
+                    cur_row.last_cursor = None
+                    reset_cursor_count += 1
+
+        if removed_batches or cleared_papers or reset_cursor_count:
             session.commit()
 
     logs = getattr(request.app.state, "pipeline_logs", None)
@@ -608,7 +638,7 @@ def clear_stale_pipeline(
         logs.clear()
 
     state = getattr(request.app.state, "pipeline_state", None)
-    if state is not None and not state.get("running", False):
+    if state is not None:
         fresh = create_pipeline_state()
         state.clear()
         state.update(fresh)
@@ -616,6 +646,7 @@ def clear_stale_pipeline(
     return {
         "removed_batches": removed_batches,
         "cleared_papers": cleared_papers,
+        "reset_cursors": reset_cursor_count,
         "logs_cleared": True,
     }
 

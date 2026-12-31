@@ -1,7 +1,7 @@
 # TS-MIRROR 测试执行记录与缺陷分析总账（ISO/IEC/IEEE 29119-3 / 29119-4）
 
 > **遵循标准**：ISO/IEC/IEEE 29119-2（测试过程）、29119-3（测试文档与日志）、29119-4（测试设计技术：`EP` 等价类 / `BVA` 边界值 / `DT` 判定表 / `ST` 状态转换 / `EG` 错误推测）+ 强制「五类考查项（正常输入 / 信息缺失 / 信息矛盾 / 异常输出 / 服务超时）」。
-> **执行汇总（Phase 0 ~ Phase 8 · 含深度跨层业务审计 8 项 Bug 修复）**：全仓离线自动化用例 **634 条**（另含 1 条 `@pytest.mark.live_llm` 真网冒烟钩子按规范默认跳过），新增回归全部 **Passed / 0 Failed / 0 Warnings**。
+> **执行汇总（Phase 0 ~ Phase 8 · 含深度业务审计与大文件断点续传/实时进度条升级）**：全仓离线自动化用例 **639 条**（另含 1 条 `@pytest.mark.live_llm` 真网冒烟钩子按规范默认跳过），全部 **Passed / 0 Failed / 0 Warnings**。
 
 ## 1. 模块复杂度定级与实际用例数对照表
 
@@ -40,7 +40,8 @@
 | **T8.2** | `tests/integration/test_capacity_batch_engine.py` | 复杂状态机 + 80 GB 动态容量切批、溢出延后与分段规划防截断 | 7–20 | **8** | `EP / BVA / DT / ST / EG` | Pass |
 | **T8.3** | `tests/integration/test_web_pipeline_and_settings_ui.py` | UI 集成增量（80 GB 仪表盘 + 左侧滚动框 + 一键清空批次 + 断电恢复） | 4–10 | **4** | `EP / ST` | Pass |
 | **T8.5** | `tests/integration/test_business_audit_bugs.py` | 跨层端到端业务审计回归（专抓 Mock 单测漏过的 8 项真实业务 Bug） | 7–15 | **7** | `EP / DT / ST / EG` | Pass |
-| **合计** | **Phase 0 ~ Phase 8（32 模块 · 含业务审计加固）** | — | — | **634** | **全 5 类技术覆盖** | **100% Pass** |
+| **T8.6** | `tests/unit/test_download_progress_and_resume.py` | 大文件 HTTP Range 断点续传（防 SSL EOF）+ 实时下载进度条 UI/API | 5–10 | **5** | `EP / BVA / DT / ST` | Pass |
+| **合计** | **Phase 0 ~ Phase 8（33 模块 · 含业务审计与断点续传）** | — | — | **639** | **全 5 类技术覆盖** | **100% Pass** |
 
 ---
 
@@ -255,3 +256,42 @@
 | T8.1+ | `TC-HTML-EG-001/BVA-001` | 2 | `EG/BVA` | 异常/边界 | AI 编造页面白名单之外的 URL 被代码 100% 拦截；套娃互指 HTML 严格止步 2 跳并防环 | 零幻觉请求、绝不死循环 | 2/2 通过 | Pass | 无缺陷 |
 | T8.1+ | `TC-HTML-EP-005/006/DT-001/ST-001` | 4 | `EP/DT/ST` | 论文/HF 兜底与超时 | 原 HTML 失败自动拉取关联论文 `repo_url` 原始 `README.md` 提链下载；HF 公开基准库目录树精准归一化文件名匹配（无关名零误下）；模拟 `respx`/LLM 超时优雅降级 | 4/4 精准命中或安全拒绝，绝不张冠李戴 | 4/4 通过 | Pass | 无缺陷 |
 | T8.5 | `AUDIT-BUG-001~008` | 7 | `EP/DT/ST/EG` | 跨层业务审计 | ① 详情页「重下」真正排队执行批次；② 详情页编辑弹窗暴露 `access_url`/`acquisition_type`；③ `from-url` API 与网页 `run_immediately` 真实调度；④ 活跃批次 409 并发互斥锁；⑤ 实验室流式下载禁止 `read_bytes()` 防 GB 级 OOM；⑥ `/intake`、`/settings`、`/pipeline` 静默按钮与旧 `/5` 文案修复；⑦ `PUT` 拒绝清空 `direct_download` URL | 7/7 审计用例先全红再全绿，101/101 关联回归零回归 | 7/7 通过 | Pass | 8 项均为真实端到端业务漏测缺陷，已逐一补全修复并固化为长期防回归审计用例 |
+| T8.6 | `TC-DL-EP-001~002/DT-001/BVA-001/UI-001` | 5 | `EP/BVA/DT/ST` | 断点续传与进度条 | 模拟大文件下载中途抛 `ssl.SSLEOFError` 后发 `Range: bytes=<offset>-` 206 无损拼合；不支持 Range 返回 200 时自动截断防双倍拼接；续传总字节严格受 `max_bytes` 门控；`/api/pipeline/state` 与 `/pipeline` 实时暴露下载进度条/网速/ETA | 5/5 全绿（关联 66/66 全绿，0 警告） | 5/5 通过 | Pass | **TDD 捕获真实缓冲缺陷**：`httpx` `iter_bytes(chunk_size=131072)` 会在内部攒满 128KB 才落盘导致异常前尾块丢失，改用默认零缓冲 `iter_bytes()` 后立即修复 |
+
+## 2026-12-31 采集与镜像入库故障回归
+
+现场取证只读访问本机数据库、暂存文件、流水线状态接口和 OpenList 镜像目录。回归用例使用临时 SQLite 和模拟服务，不向真实网盘上传文件。可用 `python -m pytest -q -k incident` 单独复跑。
+
+| 用例 | 技术与类别 | 输入及模拟范围 | 预期 | 实测与处理 |
+| --- | --- | --- | --- | --- |
+| test_incident_paper_identity_comes_from_source | DT 信息矛盾 | 模拟 AI 返回错误论文 ID 和标题 | 保留本地论文身份 | 通过。修复前返回模型的错误 ID，现以原始论文元数据为准 |
+| test_incident_noaa_station_is_not_global_dataset | EG 异常输出 | respx 模拟含多个站点 CSV 的 NOAA 年目录 | 阻止将首个分片当成全集 | 通过。未请求首个站点，提示需要完整归档 |
+| test_incident_zenodo_timeout_is_bounded | ST 服务超时 | respx 模拟 Zenodo API 读取超时 | 向外层报告超时，不进入无限等待的备用下载器 | 通过。此前异常被吞掉并转交 datahugger |
+| test_incident_failure_sync_does_not_abort_queue[transient] | ST 服务超时 | 模拟存储首次同步失败，下一项为正常 CSV | 后续项发布且网盘有前项失败记录 | 通过。原先中断于 record_failure，现全量发布时补齐记录 |
+| test_incident_failure_sync_does_not_abort_queue[persistent] | ST 服务超时 | 模拟网盘始终不可用 | 后续项仍执行，保留文件和失败记录，提示文档待同步 | 通过。无虚假成功，未遗留 running |
+| test_incident_interrupted_worker_releases_running_job | EG 异常输出 | 模拟容量探测器抛出异常 | 保存真实失败节点，释放运行锁 | 通过。批次为 failed，页面可识别 probe_capacity |
+| test_incident_running_worker_cannot_be_cleared | DT 信息矛盾 | TestClient 带有活动批次及部分下载文件 | 保护运行记录与暂存 | 通过。清历史返回 409，清暂存返回 503。原清理成功用例改用已结束批次 |
+| test_incident_stream_upload_rewinds_after_gateway_error | ST 正常输入与重试 | 禁止 Path.read_bytes，respx 首次返回 503，第二次成功 | 两次 PUT 均含完整原始数据 | 通过。修复前整文件读入内存，现逐次打开并流式发送 |
+| test_incident_stream_download_cleans_partial_on_disconnect | EG 异常输出 | 模拟流中途断开，目标原有文件 | 保留旧文件并清理下载碎片 | 通过。原子替换仅在完整传输后进行 |
+
+另用现场已通过校验的 UCI 电力 ZIP 副本复放单项计划。用临时文件夹代替网盘，运行 run_batch、LabCatalogService 和 LabPullService。检索、拉取和 SHA-256 核对通过，文件大小 261335609 字节，摘要为 `f6c4d0e0df12ecdb9ea008dd6eef3518adb52c559d04a9bac2e1b81dcfc8d4e1`。该验证不覆盖百度网盘写入、远端实验室网络或真实模型调用。
+全量离线回归 648 项通过，1 项 live_llm 未运行，耗时 134.27 秒。首次执行临时 Git 仓库写入触发 Windows 路径过长，改用项目内短路径作为 pytest 独立临时目录后全量通过。
+
+## 2026-12-31 逐份发布与暂存复用
+
+本次修订以每项独立发布为验收条件。队列结束时批次为 `completed`，单项仍可为失败或延后。旧记录中的批次检空和整批失败预期仅适用于旧版本。使用临时 SQLite、临时目录及模拟网络隔离生产数据。
+
+| 用例 ID 与方法 | 前置与输入 | 预期 | 实测与修复 | 结果 |
+|---|---|---|---|---|
+| TC-T82-BVA-001 边界值 | 1000 B 上限，依次 400、450、300 B | 下载下一项前已发布上一项并释放空间 | 总量超过 1000 B，三项均成功，消除累计上限 | 通过 |
+| TC-T82-EP-003 等价类 | 未知大小，700、400 B，上限 1000 B | 重用已释放空间 | 两项已发布 | 通过 |
+| test_incident_probe_error_is_isolated 异常推测 | 探测器抛异常 | 单项失败且队列正常结束 | 替代旧 interrupted_worker 用例，异常在探测阶段隔离 | 通过 |
+| test_streaming_retained_upload_defer_only_one_then_resume 状态转换 | 模拟 700 B 上传失败，随后 500、300 B | 延后 500 B，发布 300 B，重试复用 700 B | 两轮仅下载三次，最终暂存已清 | 通过 |
+| test_streaming_verifier_exception_and_failed_download_leave_next_item_clean 异常推测 | 校验器抛 ValueError，第二项下载超时，第三项正常 | 记录两项失败，第三项发布 | 两项隔离，第三项成功，无残留 | 通过 |
+| test_streaming_migrate_legacy_status_preserves_children 状态转换 | 旧 SQLite 状态约束及子表，重复迁移 | 允许 failed，保留外键 | 原子升级后子表保留，外键检查无错误 | 通过 |
+| test_streaming_bad_plan_does_not_drop_valid_peer 判定表 | 模拟分组计划中首项非法 | 拆分隔离错误项 | 仅首项失败，第二项发布 | 通过 |
+| test_streaming_openlist_retries_temporary_500_on_read 状态转换 | 模拟 HTTP 500 后 200 | 有限重试 | 重读成功 | 通过 |
+| test_streaming_ddgs_no_results_falls_back_to_paper_evidence 等价类 | 模拟 DDGS 无结果异常 | 返回空搜索证据 | 不再抛出接口错误，允许沿用论文证据 | 通过 |
+| test_streaming_zenodo_resume_uses_record_file_without_redownloading 状态转换 | 部分 ZIP 与模拟 HTTP 206 | 复用先前字节 | 从断点续传并完成文件 | 通过 |
+
+在项目虚拟环境执行 `pytest tests/unit tests/integration -m "not live_llm" -q -p no:cacheprovider`，使用独立短路径临时目录。655 项通过，1 项按标记排除，耗时 122.52 秒。真实模型、百度网盘及本机实验室端的单独验收见[真实业务验收](../真实业务验收.md)。

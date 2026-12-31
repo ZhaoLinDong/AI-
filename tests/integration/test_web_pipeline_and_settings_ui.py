@@ -345,10 +345,22 @@ def test_tc_t83_ep_002_settings_renders_80gb_limit_and_builder_python_path(env: 
     assert cfg["builder_python"] in html
 
 
+def test_incident_running_worker_cannot_be_cleared(env: dict[str, Any]) -> None:
+    with Session(env["engine"]) as session:
+        session.add(BatchJob(batch_id="active", thread_id="lg_active", target_size=2, status="running"))
+        session.commit()
+    env["app"].state.pipeline_state["running"] = True
+    (env["staging"] / "inflight.part").write_bytes(b"data")
+    assert env["client"].post("/api/pipeline/clear-stale", json={"clear_batch_history": True}).status_code == 409
+    assert env["client"].post("/api/staging/cleanup").status_code == 503
+    assert "强制清空暂存目录并检空" not in env["client"].get("/pipeline").text
+    assert (env["staging"] / "inflight.part").is_file()
+
+
 def test_tc_t83_ep_003_sidebar_batch_items_scrollable_and_clear_batch_history_works(env: dict[str, Any]) -> None:
     """TC-T83-EP-003 [EP/UI] 左侧批次项固定高度可滚动不撑变形、未运行项显示待执行；清空批次后左侧列表立即消失且保持文档一致。"""
     with Session(env["engine"]) as session:
-        job = BatchJob(batch_id="batch_big_15", thread_id="lg_big_15", target_size=15, status="running", staging_cleared=False)
+        job = BatchJob(batch_id="batch_big_15", thread_id="lg_big_15", target_size=15, status="completed", staging_cleared=True)
         session.add(job)
         session.flush()
         for i in range(1, 16):

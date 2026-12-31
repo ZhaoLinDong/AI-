@@ -116,8 +116,8 @@ def _seed(engine: Any, items: list[tuple[str, str, str]]) -> list[int]:
 # ---------------------------------------------------------------------------
 
 
-def test_tc_t82_bva_001_capacity_overflow_defers_next_dataset_and_flushes_current_batch(tmp_path: Path) -> None:
-    """TC-T82-BVA-001 [BVA/正常输入] 400B + 450B <= 1000B 装入本批推送网盘；第 3 份 300B 会超 1000B 自动延后保持 pending 留下一批。"""
+def test_tc_t82_bva_001_uploads_before_next_download_and_releases_space(tmp_path: Path) -> None:
+    """TC-T82-BVA-001 [BVA/正常输入] 累计 1150B 超过 1000B，逐份提交后释放容量，下一项开始前即可查询前项。"""
     engine = create_db_engine(f"sqlite:///{tmp_path / 'cap1.db'}")
     init_db(engine)
     ds_ids = _seed(
@@ -135,6 +135,10 @@ def test_tc_t82_bva_001_capacity_overflow_defers_next_dataset_and_flushes_curren
         return SizeProbeResult(estimated_bytes=sizes[item.dataset_id], resolved_url=item.source_url)
 
     def _dl(item: BatchTaskPlanItem, staging_dir: Path, _proxy: Any) -> AcquireArtifact:
+        if downloaded_calls:
+            prev = session.get(Dataset, downloaded_calls[-1])
+            assert prev.status == "downloaded" and prev.mirror_path in storage.files
+            assert not list((tmp_path / "staging").rglob("*.csv"))
         downloaded_calls.append(item.dataset_id)
         fp = staging_dir / item.slug / f"{item.slug}.csv"
         fp.parent.mkdir(parents=True, exist_ok=True)
@@ -157,22 +161,78 @@ def test_tc_t82_bva_001_capacity_overflow_defers_next_dataset_and_flushes_curren
             size_prober=_probe,
             max_batch_bytes=1000,
         )
-        assert summary.status == "paused_cleanup"
-        assert summary.succeeded_ids == [ds_ids[0], ds_ids[1]]
-        assert summary.deferred_ids == [ds_ids[2]]
-        assert summary.staged_bytes == 850
-        assert downloaded_calls == [ds_ids[0], ds_ids[1]]  # 第 3 份根本没下载
-
-        assert session.get(Dataset, ds_ids[0]).status == "downloaded"
-        assert session.get(Dataset, ds_ids[1]).status == "downloaded"
-        assert session.get(Dataset, ds_ids[2]).status == "pending"  # 留待下一批！
-        assert "/ts_dataset_mirror/datasets/ds_a/ds_a.csv" in storage.files
-        assert "/ts_dataset_mirror/datasets/ds_b/ds_b.csv" in storage.files
-        assert "/ts_dataset_mirror/datasets/ds_c/ds_c.csv" not in storage.files
+        assert summary.status == "completed" and summary.staging_cleared
+        assert summary.succeeded_ids == downloaded_calls == ds_ids
+        assert summary.deferred_ids == []
+        assert summary.staged_bytes == 0
+        for ds_id in ds_ids:
+            ds = session.get(Dataset, ds_id)
+            assert ds.status == "downloaded" and ds.mirror_path in storage.files
         job = session.get(BatchJob, "batch_cap_1")
         assert job is not None
         assert job.max_batch_bytes == 1000
-        assert job.staged_bytes == 850
+        assert job.staged_bytes == 0
+    engine.dispose()
+
+
+def test_incident_probe_error_is_isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'worker.db'}")
+    init_db(engine)
+    ids = _seed(engine, [("one", "One", "https://example.org/one.csv")])
+    app = create_pc_app(engine=engine, workspace_dir=tmp_path, storage=_FakeStorage(),
+                        ai_client=_AutoPlanAI(), enable_scheduler=False)
+
+    def broken_probe(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("probe interrupted")
+
+    monkeypatch.setattr("pc_app.pipeline.batch_graph.probe_remote_size", broken_probe)
+    client = TestClient(app)
+    response = client.post("/api/batches/trigger", json={"dataset_ids": ids})
+    assert response.status_code == 202
+    assert client.get("/api/batches").json()["batches"][0]["status"] == "completed"
+    assert "probe interrupted" in client.get("/api/failures").json()["items"][0]["error_reason"]
+    assert "probe_capacity" in client.get("/api/pipeline/state").json()["failed_stages"]
+    engine.dispose()
+
+
+@pytest.mark.parametrize("outage", ["transient", "persistent"])
+def test_incident_failure_sync_does_not_abort_queue(tmp_path: Path, outage: str) -> None:
+    class OfflineStorage(_FakeStorage):
+        attempts = 0
+
+        def upload_file(self, local_path: Path, remote_path: str, *, verify_size: bool = True) -> RemoteFileMeta:
+            self.attempts += 1
+            if self.attempts == 1 or outage == "persistent":
+                raise StorageError("OpenList 请求超时")
+            return super().upload_file(local_path, remote_path, verify_size=verify_size)
+
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'test.db'}")
+    init_db(engine)
+    ids = _seed(engine, [("blocked", "Blocked", "https://physionet.org/content/x/"),
+                         ("good", "Good", "https://example.org/good.csv")])
+    storage = OfflineStorage()
+    attempted = []
+
+    def download(item: BatchTaskPlanItem, staging: Path, proxy: Any) -> AcquireArtifact:
+        attempted.append(item.dataset_id)
+        file = staging / "good.csv"
+        file.write_bytes(b"time,value\n1,2\n")
+        return AcquireArtifact(dataset_id=item.dataset_id, slug=item.slug, local_path=file,
+                               branch_type="direct_download", tool_used="httpx")
+
+    with Session(engine) as session:
+        result = run_batch("batch_sync", ids, db=session, storage=storage, ai_client=_AutoPlanAI(),
+                           staging_dir=tmp_path / "staging", local_docs_dir=tmp_path / "docs",
+                           checkpoint_db_path=tmp_path / "ckpt.sqlite", direct_downloader=download)
+        assert attempted == ids[1:]
+        assert result.pending_doc_sync == (outage == "persistent")
+        assert result.succeeded_ids == (ids[1:] if outage == "transient" else [])
+        assert len(session.exec(select(FailureLog)).all()) == len(result.failed_ids)
+        assert session.get(BatchJob, "batch_sync").status != "running"
+        if outage == "transient":
+            assert "Blocked" in storage.files["/ts_dataset_mirror/docs/失败记录.md"].decode()
+        else:
+            assert list((tmp_path / "staging").rglob("good.csv"))
     engine.dispose()
 
 
@@ -211,7 +271,7 @@ def test_tc_t82_ep_001_queue_drain_under_capacity_auto_flushes_all_items(tmp_pat
         )
         assert summary.succeeded_ids == ds_ids
         assert summary.deferred_ids == []
-        assert summary.staged_bytes == 600
+        assert summary.staged_bytes == 0
         assert "/ts_dataset_mirror/catalog.json" in storage.files
     engine.dispose()
 
@@ -243,7 +303,7 @@ def test_tc_t82_ep_002_dynamic_queue_supports_more_than_5_small_datasets_in_one_
             max_batch_bytes=1000,
         )
         assert len(summary.succeeded_ids) == 6
-        assert summary.staged_bytes == 600
+        assert summary.staged_bytes == 0
     engine.dispose()
 
 
@@ -252,8 +312,8 @@ def test_tc_t82_ep_002_dynamic_queue_supports_more_than_5_small_datasets_in_one_
 # ---------------------------------------------------------------------------
 
 
-def test_tc_t82_ep_003_unknown_probe_size_defers_when_actual_artifact_overflows_remaining_capacity(tmp_path: Path) -> None:
-    """TC-T82-EP-003 [EP/信息缺失] 探测返回 None 时按实际产出字节判断：第 1 份 700B 落盘，第 2 份 400B 触发超限延后至下一批。"""
+def test_tc_t82_ep_003_unknown_probe_size_reuses_released_capacity(tmp_path: Path) -> None:
+    """TC-T82-EP-003 [EP/信息缺失] 探测返回 None 时按实际产出字节判断：第 1 份 700B 落盘，第 2 份 400B 使用已释放的容量。"""
     engine = create_db_engine(f"sqlite:///{tmp_path / 'cap_unk.db'}")
     init_db(engine)
     ds_ids = _seed(
@@ -286,9 +346,9 @@ def test_tc_t82_ep_003_unknown_probe_size_defers_when_actual_artifact_overflows_
             size_prober=lambda it, _p: SizeProbeResult(estimated_bytes=None, resolved_url=it.source_url),
             max_batch_bytes=1000,
         )
-        assert summary.succeeded_ids == [ds_ids[0]]
-        assert summary.deferred_ids == [ds_ids[1]]
-        assert session.get(Dataset, ds_ids[1]).status == "pending"
+        assert summary.succeeded_ids == ds_ids
+        assert not summary.deferred_ids and summary.staged_bytes == 0
+        assert session.get(Dataset, ds_ids[1]).status == "downloaded"
     engine.dispose()
 
 
@@ -409,4 +469,112 @@ def test_tc_t82_ep_004_api_batches_trigger_accepts_more_than_5_actionable_and_re
     body = r_list.json()
     assert body["max_batch_bytes"] == 80 * 1024 * 1024 * 1024
     assert body["actionable_pending_count"] == 6
+    engine.dispose()
+
+def test_streaming_retained_upload_defer_only_one_then_resume(tmp_path: Path) -> None:
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'retained.db'}")
+    init_db(engine)
+    ids = _seed(engine, [(name, name, f"https://example.org/{name}.csv") for name in ("hold", "big", "tiny")])
+    sizes = {"hold": 700, "big": 500, "tiny": 300}
+    calls = []
+    storage = _FakeStorage(fail_slug="hold")
+
+    def download(item, root, proxy):
+        calls.append(item.slug)
+        dest = root / item.slug / "source.csv"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"x" * sizes[item.slug])
+        return AcquireArtifact(dataset_id=item.dataset_id, slug=item.slug, local_path=dest,
+                               tool_used="httpx", branch_type="direct_download")
+
+    with Session(engine) as session:
+        kwargs = dict(db=session, storage=storage, ai_client=_AutoPlanAI(), staging_dir=tmp_path / "staging",
+                      local_docs_dir=tmp_path / "docs", checkpoint_db_path=tmp_path / "check.sqlite",
+                      direct_downloader=download, max_batch_bytes=1000,
+                      size_prober=lambda t, _: SizeProbeResult(estimated_bytes=sizes[t.slug], resolved_url=t.source_url))
+        result = run_batch("first", ids, **kwargs)
+        assert result.failed_ids == ids[:1] and result.staged_bytes == 700
+        assert result.deferred_ids == ids[1:2] and result.succeeded_ids == ids[2:]
+        assert calls == ["hold", "tiny"]
+        storage.fail_slug = None
+        result = run_batch("second", ids[:2], **kwargs)
+        assert result.succeeded_ids == ids[:2] and result.staging_cleared
+        assert calls == ["hold", "tiny", "big"]
+    engine.dispose()
+
+
+def test_streaming_verifier_exception_and_failed_download_leave_next_item_clean(tmp_path: Path) -> None:
+    from pc_app.pipeline.acquirers import verify_checkpoint
+
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'bad.db'}")
+    init_db(engine)
+    ids = _seed(engine, [(name, name, f"https://example.org/{name}.csv") for name in ("bad", "broken", "ok")])
+
+    def download(item, root, proxy):
+        dest = root / item.slug / "source.csv"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"123")
+        if item.slug == "broken":
+            raise TimeoutError("read timeout")
+        return AcquireArtifact(dataset_id=item.dataset_id, slug=item.slug, local_path=dest,
+                               tool_used="httpx", branch_type="direct_download")
+
+    def verify(art, extensions):
+        if art.slug == "bad":
+            raise ValueError("broken file")
+        return verify_checkpoint(art, extensions)
+
+    with Session(engine) as session:
+        summary = run_batch("errors", ids, db=session, storage=_FakeStorage(), ai_client=_AutoPlanAI(),
+                            staging_dir=tmp_path / "staging", local_docs_dir=tmp_path / "docs",
+                            checkpoint_db_path=tmp_path / "c.sqlite", direct_downloader=download,
+                            max_batch_bytes=3, verifier=verify)
+        assert summary.failed_ids == ids[:2] and summary.succeeded_ids == ids[2:]
+        assert summary.staging_cleared and not list((tmp_path / "staging").iterdir())
+    engine.dispose()
+
+
+def test_streaming_migrate_legacy_status_preserves_children(tmp_path: Path) -> None:
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'legacy.db'}")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("""CREATE TABLE batch_jobs (
+            batch_id TEXT PRIMARY KEY, status TEXT CHECK (status IN ('planning','running','paused_cleanup','completed'))
+        )""")
+        conn.exec_driver_sql("CREATE TABLE previous (job TEXT REFERENCES batch_jobs(batch_id) ON DELETE CASCADE)")
+        conn.exec_driver_sql("INSERT INTO batch_jobs VALUES ('old','running')")
+        conn.exec_driver_sql("INSERT INTO previous VALUES ('old')")
+    init_db(engine)
+    init_db(engine)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE batch_jobs SET status='failed'")
+        assert conn.exec_driver_sql("SELECT * FROM previous").scalar_one() == "old"
+        assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        assert not conn.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+    engine.dispose()
+
+
+def test_streaming_bad_plan_does_not_drop_valid_peer(tmp_path: Path) -> None:
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'plan.db'}")
+    init_db(engine)
+    ids = _seed(engine, [("bad", "Bad", "https://example.org/bad.csv"),
+                         ("good", "Good", "https://example.org/good.csv")])
+
+    class BadPlan(_AutoPlanAI):
+        def create(self, **kw):
+            if "bad.csv" in kw["messages"][-1]["content"]:
+                raise ValueError("bad item")
+            return super().create(**kw)
+
+    def download(item, root, proxy):
+        assert item.slug == "good"
+        dest = root / "source.csv"
+        dest.write_bytes(b"123")
+        return AcquireArtifact(dataset_id=item.dataset_id, slug=item.slug, local_path=dest,
+                               tool_used="httpx", branch_type="direct_download")
+
+    with Session(engine) as session:
+        summary = run_batch("plans", ids, db=session, storage=_FakeStorage(), ai_client=BadPlan(),
+                            staging_dir=tmp_path / "staging", local_docs_dir=tmp_path / "docs",
+                            checkpoint_db_path=tmp_path / "c.sqlite", direct_downloader=download)
+        assert summary.failed_ids == ids[:1] and summary.succeeded_ids == ids[1:]
     engine.dispose()

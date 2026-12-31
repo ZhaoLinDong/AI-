@@ -248,6 +248,7 @@ class BatchItem(SQLModel, table=True):
         sa_column=Column(Boolean, nullable=False, server_default=text("0")),
     )
     retry_count: int = Field(default=0, sa_column=Column(SmallInteger, nullable=False, server_default=text("0")))
+    staged_artifact: Optional[str] = Field(default=None, sa_column=Column(String, nullable=True))
     executed_at: Optional[datetime] = Field(default=None, sa_column=Column(DateTime, nullable=True))
 
     batch: Optional[BatchJob] = Relationship(back_populates="items")
@@ -333,3 +334,27 @@ def init_db(engine: Engine) -> None:
                 conn.exec_driver_sql(
                     "ALTER TABLE batch_jobs ADD COLUMN staged_bytes BIGINT NOT NULL DEFAULT 0"
                 )
+            item_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(batch_items)").fetchall()}
+            if "staged_artifact" not in item_cols:
+                conn.exec_driver_sql("ALTER TABLE batch_items ADD COLUMN staged_artifact TEXT")
+
+        # 早期库缺少 failed 状态。SQLite 不能就地修改 CHECK，保留原列与所有子表记录。
+        with engine.connect() as conn:
+            ddl = conn.exec_driver_sql("SELECT sql FROM sqlite_master WHERE name='batch_jobs'").scalar_one()
+            legacy = "'planning','running','paused_cleanup','completed'"
+            if legacy + ")" in ddl:
+                conn.commit()
+                conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+                try:
+                    conn.exec_driver_sql("BEGIN IMMEDIATE")
+                    conn.exec_driver_sql(ddl.replace("CREATE TABLE batch_jobs", "CREATE TABLE batch_jobs_new", 1)
+                                         .replace(legacy, legacy + ",'failed'", 1))
+                    conn.exec_driver_sql("INSERT INTO batch_jobs_new SELECT * FROM batch_jobs")
+                    conn.exec_driver_sql("DROP TABLE batch_jobs")
+                    conn.exec_driver_sql("ALTER TABLE batch_jobs_new RENAME TO batch_jobs")
+                    if conn.exec_driver_sql("PRAGMA foreign_key_check").first():
+                        raise RuntimeError("批次表迁移未通过外键检查")
+                    conn.commit()
+                finally:
+                    conn.rollback()
+                    conn.exec_driver_sql("PRAGMA foreign_keys=ON")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -25,6 +26,7 @@ from pc_app.pipeline.acquirers import (
     DEFAULT_HF_BENCHMARK_REPOS,
     AcquireArtifact,
     CapacityOverflowError,
+    DownloadProgress,
     RestrictedSourceError,
     SizeProbeResult,
     VerificationResult,
@@ -84,6 +86,7 @@ class StagingStatus(BaseModel):
     total_bytes: int
     max_batch_bytes: int = DEFAULT_MAX_BATCH_BYTES
     batch_paused: bool
+    can_start: bool = False
     remaining_entries: list[str] = Field(default_factory=list)
 
 
@@ -110,11 +113,8 @@ class BatchGraphState(TypedDict, total=False):
     current_artifact: dict[str, Any] | None
     max_batch_bytes: int
     staged_bytes: int
-    staged_artifacts: list[dict[str, Any]]
     deferred_ids: list[int]
     probe_action: str
-    flush_now: bool
-    acquire_overflow_defer: bool
     succeeded_ids: list[int]
     failed_ids: list[int]
     events: list[dict[str, Any]]
@@ -145,6 +145,7 @@ class BatchRunSummary(BaseModel):
     max_batch_bytes: int = DEFAULT_MAX_BATCH_BYTES
     staging_cleared: bool
     gate_blocked: bool = False
+    pending_doc_sync: bool = False
 
 
 def _utcnow() -> datetime:
@@ -232,6 +233,8 @@ def _validate_plan_against_inputs(plan: BatchExecutionPlan, datasets: list[Datas
     by_id = {d.dataset_id: d for d in datasets}
     for task in plan.tasks:
         src = by_id[task.dataset_id]
+        if task.slug != src.slug or task.target_mirror_dir != f"/ts_dataset_mirror/datasets/{src.slug}/":
+            raise BatchPlanningError(f"数据集 {src.name} 的规划目录与登记标识不一致")
         if task.source_url.strip() != src.access_url.strip():
             raise BatchPlanningError(
                 f"数据集 {src.name} 的 source_url ({task.source_url}) 与输入清单 ({src.access_url}) 不一致，疑似编造"
@@ -391,7 +394,6 @@ def _default_advance_or_pause(state: BatchGraphState) -> dict[str, Any]:
             "last_error": "",
             "current_artifact": None,
             "probe_action": "proceed",
-            "acquire_overflow_defer": False,
         }
     return {"batch_paused": True}
 
@@ -443,21 +445,10 @@ def build_batch_graph(
     )
     builder.add_edge("plan_batch", "probe_capacity")
 
-    def _after_probe(state: BatchGraphState) -> str:
-        action = state.get("probe_action", "proceed")
-        if action in ("flush", "fail", "pause"):
-            return action
-        return "proceed"
-
     builder.add_conditional_edges(
         "probe_capacity",
-        _after_probe,
-        {
-            "proceed": "route_branch",
-            "flush": "push_via_openlist",
-            "fail": "record_failure",
-            "pause": "pause_and_cleanup",
-        },
+        lambda state: state.get("probe_action", "proceed"),
+        {"proceed": "route_branch", "fail": "record_failure", "defer": "advance_or_pause"},
     )
 
     def _pick_branch(state: BatchGraphState) -> str:
@@ -477,38 +468,23 @@ def build_batch_graph(
     builder.add_edge("exec_code_build", "verify_checkpoint")
 
     def _after_verify(state: BatchGraphState) -> str:
-        if state.get("acquire_overflow_defer"):
-            return "ok"
+        if state.get("probe_action") == "defer":
+            return "defer"
         if state.get("last_error"):
             return "retry" if state.get("retry_count", 0) < 3 else "fail"
-        if state.get("flush_now", True):
-            return "ok"
-        return "stage"
+        return "ok"
 
     builder.add_conditional_edges(
-        "verify_checkpoint",
-        _after_verify,
-        {
-            "retry": "route_branch",
-            "fail": "record_failure",
-            "ok": "push_via_openlist",
-            "stage": "advance_or_pause",
-        },
+        "verify_checkpoint", _after_verify,
+        {"retry": "route_branch", "fail": "record_failure", "ok": "push_via_openlist",
+         "defer": "advance_or_pause"},
     )
     builder.add_edge("record_failure", "advance_or_pause")
     builder.add_edge("push_via_openlist", "advance_or_pause")
-
-    def _after_advance(state: BatchGraphState) -> str:
-        if state.get("batch_paused"):
-            if state.get("staged_artifacts"):
-                return "flush"
-            return "pause"
-        return "next"
-
     builder.add_conditional_edges(
         "advance_or_pause",
-        _after_advance,
-        {"next": "probe_capacity", "flush": "push_via_openlist", "pause": "pause_and_cleanup"},
+        lambda state: "pause" if state.get("batch_paused") else "next",
+        {"next": "probe_capacity", "pause": "pause_and_cleanup"},
     )
     builder.add_edge("pause_and_cleanup", "verify_staging_empty")
     builder.add_edge("verify_staging_empty", END)
@@ -555,6 +531,15 @@ def _dataset_to_dto(ds: Dataset) -> DatasetDTO:
     )
 
 
+_TASK_DIR = re.compile(r"item-[0-9]+-[a-f0-9]{16}")
+
+
+def task_staging_dir(root: Path, dataset_id: int, source_url: str) -> Path:
+    """同一数据集更换来源后必须使用独立目录，不得复用旧文件。"""
+    key = hashlib.sha256(source_url.strip().encode()).hexdigest()[:16]
+    return root / f"item-{dataset_id}-{key}"
+
+
 def run_batch(
     batch_id: str,
     dataset_ids: list[int],
@@ -575,17 +560,20 @@ def run_batch(
     upload_retry_wait_seconds: float = 0.0,
     remote_root: str = "/ts_dataset_mirror",
     on_stage: Callable[[str, str, str], None] | None = None,
+    on_download_progress: Callable[[DownloadProgress], None] | None = None,
 ) -> BatchRunSummary:
     def _emit(node_id: str, status: str, detail: str = "") -> None:
         if on_stage is not None:
             on_stage(node_id, status, detail)
 
+    max_batch_bytes = min(max_batch_bytes, DEFAULT_MAX_BATCH_BYTES)
+    staging_dir = _validate_staging_root(staging_dir)
     staging_dir.mkdir(parents=True, exist_ok=True)
     thread_id = f"lg_{batch_id}"
 
-    _emit("check_gate", "active", f"校验暂存目录空门禁：{staging_dir}")
-    if any(p.name != ".gitkeep" for p in staging_dir.iterdir()):
-        _emit("check_gate", "failed", "暂存目录非空，已阻断新批次启动")
+    _emit("check_gate", "active", f"检查暂存目录：{staging_dir}")
+    if not get_staging_status(staging_dir).can_start:
+        _emit("check_gate", "failed", "暂存目录有未知文件，请先核对")
         return BatchRunSummary(
             batch_id=batch_id,
             thread_id=thread_id,
@@ -598,8 +586,10 @@ def run_batch(
             staging_cleared=False,
             gate_blocked=True,
         )
-    _emit("check_gate", "completed", "暂存目录为空（0 B），放行本批次")
+    _emit("check_gate", "completed", "已核对暂存目录，按可用空间逐项处理")
 
+    if not dataset_ids or len(dataset_ids) != len(set(dataset_ids)):
+        raise BatchPlanningError("候选数据集 ID 不能为空或重复")
     ds_rows: list[Dataset] = []
     paper_repo_urls_by_dataset: dict[int, list[str]] = {}
     for ds_id in dataset_ids:
@@ -651,48 +641,55 @@ def run_batch(
         probe_runner = probe_remote_size
 
     def _plan_node(_state: BatchGraphState) -> dict[str, Any]:
-        _emit("plan_batch", "active", f"独立 AI 会话规划批次 {batch_id}（候选 {len(ds_dtos)} 份，单批容量上限 {max_batch_bytes / (1024**3):.2f} GB）...")
-        plan = plan_batch_tasks(
-            batch_id,
-            ds_dtos,
-            ai_client,
-            retry_wait_seconds=0.0,
-            on_progress=lambda msg: _emit("plan_batch", "active", msg),
-        )
+        _emit("plan_batch", "active", f"独立 AI 会话规划批次 {batch_id}（候选 {len(ds_dtos)} 份，本地暂存上限 {max_batch_bytes / (1024**3):.2f} GB）...")
+        tasks: list[dict[str, Any]] = []
         item_map: dict[int, int] = {}
-        for task in plan.tasks:
-            item = BatchItem(
-                batch_id=batch_id,
-                dataset_id=task.dataset_id,
-                branch_type=task.branch_type,
-                checkpoint_ok=False,
-                retry_count=0,
-            )
+
+        def plan_group(group: list[DatasetDTO]) -> None:
+            try:
+                plan = plan_batch_tasks(batch_id, group, ai_client, retry_wait_seconds=0.0)
+            except Exception as exc:
+                # 局部契约错误二分定位。服务整体不可用时不为每一项重复请求。
+                if len(group) > 1 and isinstance(exc, BatchPlanningError):
+                    middle = len(group) // 2
+                    plan_group(group[:middle])
+                    plan_group(group[middle:])
+                    return
+                for ds in group:
+                    tasks.append({"dataset_id": ds.dataset_id, "slug": ds.slug,
+                                  "branch_type": "code_build" if ds.acquisition_type == "code_build" else "direct_download",
+                                  "planning_error": sanitize_error_reason(f"规划失败：{exc}")})
+                return
+            by_id = {t.dataset_id: t for t in plan.tasks}
+            tasks.extend(by_id[ds.dataset_id].model_dump() for ds in group)
+
+        for start in range(0, len(ds_dtos), 8):
+            _emit("plan_batch", "active", f"规划第 {start + 1} 至 {min(start + 8, len(ds_dtos))} 项")
+            plan_group(ds_dtos[start:start + 8])
+        for task in tasks:
+            item = BatchItem(batch_id=batch_id, dataset_id=task["dataset_id"], branch_type=task["branch_type"])
             db.add(item)
             db.flush()
             assert item.item_id is not None
-            item_map[task.dataset_id] = item.item_id
+            item_map[task["dataset_id"]] = item.item_id
         batch_row = db.get(BatchJob, batch_id)
         assert batch_row is not None
         batch_row.status = "running"
         batch_row.max_batch_bytes = max_batch_bytes
         db.commit()
-        _emit("plan_batch", "completed", f"批次 {batch_id} 规划完成，共 {len(plan.tasks)} 个检查点")
+        _emit("plan_batch", "completed", f"批次 {batch_id} 规划完成，共 {len(tasks)} 个检查点")
         return {
-            "plan": plan.model_dump(),
+            "plan": {"batch_id": batch_id, "tasks": tasks},
             "item_ids": item_map,
             "current_index": 0,
             "retry_count": 0,
             "last_error": "",
             "max_batch_bytes": max_batch_bytes,
             "staged_bytes": 0,
-            "staged_artifacts": [],
             "deferred_ids": [],
             "succeeded_ids": [],
             "failed_ids": [],
             "probe_action": "proceed",
-            "flush_now": False,
-            "acquire_overflow_defer": False,
             "batch_paused": False,
         }
 
@@ -700,336 +697,251 @@ def run_batch(
         tasks = (state.get("plan") or {}).get("tasks") or []
         return BatchTaskPlanItem.model_validate(tasks[state.get("current_index", 0)])
 
+    def _slot(task: BatchTaskPlanItem) -> Path:
+        return task_staging_dir(staging_dir, task.dataset_id, task.source_url)
+
+    def _measure() -> int:
+        used = get_staging_status(staging_dir).total_bytes
+        row = db.get(BatchJob, batch_id)
+        assert row is not None
+        if row.staged_bytes != used:
+            row.staged_bytes = used
+            db.commit()
+        return used
+
+    def _release(task: BatchTaskPlanItem) -> int:
+        slot = _slot(task)
+        if slot.exists() and not slot.is_symlink() and slot.resolve().parent == staging_dir:
+            try:
+                shutil.rmtree(slot)
+            except OSError as exc:
+                _emit("pause_and_cleanup", "failed", f"{task.slug} 未能完全释放暂存：{exc}")
+        return _measure()
+
+    def _defer(state: BatchGraphState, task: BatchTaskPlanItem) -> dict[str, Any]:
+        _emit("probe_capacity", "completed", f"{task.slug} 剩余空间不足，保留待下载状态，继续检查下一项")
+        return {"probe_action": "defer", "last_error": "", "current_artifact": None,
+                "deferred_ids": [*state.get("deferred_ids", []), task.dataset_id]}
+
+    def _terminal_error(reason: str) -> dict[str, Any]:
+        return {"probe_action": "fail", "retry_count": 3, "last_error": sanitize_error_reason(reason),
+                "current_artifact": None}
+
     def _probe_node(state: BatchGraphState) -> dict[str, Any]:
-        tasks = (state.get("plan") or {}).get("tasks") or []
-        idx = state.get("current_index", 0)
-        staged = list(state.get("staged_artifacts") or [])
-        staged_bytes = int(state.get("staged_bytes", 0))
-        if idx >= len(tasks):
-            if staged:
-                return {"probe_action": "flush", "batch_paused": True, "flush_now": True}
-            return {"probe_action": "pause", "batch_paused": True}
-
+        entry = state["plan"]["tasks"][state["current_index"]]
+        if entry.get("planning_error"):
+            return _terminal_error(entry["planning_error"])
         task = _current_task(state)
-        _emit("probe_capacity", "active", f"预估体积并校验单批容量预算：{task.slug}（已暂存 {staged_bytes} B / 上限 {max_batch_bytes} B）")
-        probe = probe_runner(task, proxy_cfg)
-        if probe.restricted_reason:
-            _emit("probe_capacity", "failed", f"{task.slug} 命中受限站点前置拦截：{probe.restricted_reason}")
-            return {
-                "probe_action": "fail",
-                "retry_count": 3,
-                "last_error": sanitize_error_reason(probe.restricted_reason),
-            }
+        slot = _slot(task)
+        used = _measure()
+        _emit("probe_capacity", "active", f"检查 {task.slug}，本地暂存已用 {used} / {max_batch_bytes} B")
+        # 上传失败或断电后只复用本库记录过、路径与源均匹配的文件，仍需重新计算 SHA-256。
+        if slot.is_dir():
+            old = db.exec(select(BatchItem).where(
+                BatchItem.dataset_id == task.dataset_id, BatchItem.staged_artifact.is_not(None)
+            ).order_by(BatchItem.item_id.desc())).first()
+            if old is not None:
+                try:
+                    saved = json.loads(old.staged_artifact)
+                    file = Path(saved["local_path"])
+                except (ValueError, TypeError, KeyError):
+                    return _terminal_error(f"{task.slug} 暂存记录损坏，请核对后重试")
+                if file.is_file() and file.resolve().is_relative_to(slot):
+                    return {"probe_action": "proceed", "current_artifact": saved,
+                            "staged_bytes": used - get_staging_status(slot).total_bytes}
+            # 只有专用下载断点允许续传，不能删除来源不明的旧文件。
+            if not all(p.name.endswith(".part") for p in slot.rglob("*") if p.is_file()):
+                return _terminal_error(f"{task.slug} 有未确认的旧产物，已保留待核对")
+            used -= get_staging_status(slot).total_bytes
 
+        try:
+            probe = probe_runner(task, proxy_cfg)
+        except Exception as exc:
+            _emit("probe_capacity", "failed", f"{task.slug} 探测失败：{exc}")
+            return _terminal_error(f"容量探测失败：{exc}")
+        if probe.restricted_reason:
+            return _terminal_error(probe.restricted_reason)
         est = probe.estimated_bytes
         if est is not None and est > max_batch_bytes:
-            reason = f"单份数据集预估体积（{est} B）超过单批容量上限（{max_batch_bytes} B），已直接登记失败，请人工处理"
-            _emit("probe_capacity", "failed", f"{task.slug}：{reason}")
-            return {
-                "probe_action": "fail",
-                "retry_count": 3,
-                "last_error": reason,
-            }
-
-        if est is not None and staged_bytes > 0 and staged_bytes + est > max_batch_bytes:
-            remaining_ids = [int(t["dataset_id"]) for t in tasks[idx:]]
-            _emit(
-                "probe_capacity",
-                "completed",
-                f"加入 {task.slug}（{est} B）将超出单批容量上限（{staged_bytes + est} B > {max_batch_bytes} B），已延后至下一批并立即整批推送当前已暂存的 {len(staged)} 份数据集",
-            )
-            return {
-                "probe_action": "flush",
-                "deferred_ids": [*list(state.get("deferred_ids") or []), *remaining_ids],
-                "batch_paused": True,
-                "flush_now": True,
-                "last_error": "",
-            }
-
-        est_desc = f"{est} B" if est is not None else "未知（流式落盘实时控量）"
-        _emit("probe_capacity", "completed", f"{task.slug} 体积预估：{est_desc}，允许进入本批下载")
-        return {"probe_action": "proceed", "last_error": "", "acquire_overflow_defer": False}
+            return _terminal_error(f"单份预估体积 {est} B 超过本地暂存上限 {max_batch_bytes} B")
+        if used >= max_batch_bytes or (est is not None and est + used > max_batch_bytes):
+            return _defer(state, task)
+        _emit("probe_capacity", "completed", f"{task.slug} 可用暂存空间 {max_batch_bytes - used} B")
+        return {"probe_action": "proceed", "staged_bytes": used, "last_error": "", "current_artifact": None}
 
     def _run_acquire(state: BatchGraphState, branch: str) -> dict[str, Any]:
         task = _current_task(state)
-        tasks = (state.get("plan") or {}).get("tasks") or []
-        idx = state.get("current_index", 0)
-        staged_bytes = int(state.get("staged_bytes", 0))
-        remaining_budget = max(1, max_batch_bytes - staged_bytes)
-        node_name = "exec_code_build" if branch == "code_build" else "exec_download"
+        slot = _slot(task)
+        if state.get("current_artifact") and not state.get("last_error"):
+            _emit("route_branch", "completed", f"{task.slug} 已暂存，重新校验后直接上传")
+            return {}
+        remaining = max_batch_bytes - state["staged_bytes"]
+        node = "exec_code_build" if branch == "code_build" else "exec_download"
+        attempt = state.get("retry_count", 0) + 1
         _emit("route_branch", "completed", f"分流至 {branch}：{task.slug}")
-        _emit(node_name, "active", f"正在获取数据集：{task.slug}（第 {state.get('retry_count', 0) + 1} 次尝试）")
+        _emit(node, "active", f"正在获取数据集：{task.slug}（第 {attempt} 次尝试）")
         try:
+            slot.mkdir(exist_ok=True)
             if branch == "code_build":
                 if code_builder is not None:
-                    artifact = code_builder(task, staging_dir, proxy_cfg, ai_client)
+                    artifact = code_builder(task, slot, proxy_cfg, ai_client)
                 else:
-                    artifact = execute_code_build(
-                        task,
-                        staging_dir,
-                        proxy_cfg,
-                        ai_client,
-                        python_executable=builder_python,
-                        max_bytes=remaining_budget,
-                    )
+                    artifact = execute_code_build(task, slot, proxy_cfg, ai_client,
+                                                  python_executable=builder_python, max_bytes=remaining)
+            elif direct_downloader is not None:
+                artifact = direct_downloader(task, slot, proxy_cfg)
             else:
-                if direct_downloader is not None:
-                    artifact = direct_downloader(task, staging_dir, proxy_cfg)
-                else:
-                    artifact = execute_direct_download(
-                        task,
-                        staging_dir,
-                        proxy_cfg,
-                        max_bytes=remaining_budget,
-                        ai_client=ai_client,
-                        fallback_repo_urls=paper_repo_urls_by_dataset.get(task.dataset_id, []),
-                        hf_benchmark_repos=list(DEFAULT_HF_BENCHMARK_REPOS),
-                    )
-            _emit(node_name, "completed", f"本地产物已就绪：{task.slug}")
-            return {
-                "current_artifact": artifact.model_dump(mode="json"),
-                "last_error": "",
-                "acquire_overflow_defer": False,
-            }
+                artifact = execute_direct_download(
+                    task, slot, proxy_cfg, max_bytes=remaining, ai_client=ai_client,
+                    fallback_repo_urls=paper_repo_urls_by_dataset.get(task.dataset_id, []),
+                    hf_benchmark_repos=list(DEFAULT_HF_BENCHMARK_REPOS), on_progress=on_download_progress,
+                )
+            if artifact.dataset_id != task.dataset_id or artifact.slug != task.slug:
+                raise ValueError("产物与当前任务标识不匹配")
+            if not artifact.local_path.resolve().is_relative_to(slot):
+                raise ValueError("产物路径超出当前任务暂存目录")
+            if get_staging_status(slot).total_bytes > remaining:
+                raise CapacityOverflowError(f"产物和工作文件超过剩余暂存空间 {remaining} B")
+            _emit(node, "completed", f"本地产物已就绪：{task.slug}")
+            return {"current_artifact": artifact.model_dump(mode="json"), "last_error": ""}
         except CapacityOverflowError as exc:
-            shutil.rmtree(staging_dir / task.slug, ignore_errors=True)
-            if staged_bytes > 0:
-                remaining_ids = [int(t["dataset_id"]) for t in tasks[idx:]]
-                _emit(node_name, "completed", f"{task.slug} 流式下载超出本批剩余容量预算，已延后至下一批并立即推送当前批次")
-                return {
-                    "current_artifact": None,
-                    "last_error": "",
-                    "acquire_overflow_defer": True,
-                    "deferred_ids": [*list(state.get("deferred_ids") or []), *remaining_ids],
-                    "batch_paused": True,
-                    "flush_now": True,
-                }
-            reason = sanitize_error_reason(f"单份数据集超出单批容量上限：{exc}")
-            _emit(node_name, "failed", f"{task.slug}：{reason}")
-            return {"current_artifact": None, "retry_count": 3, "last_error": reason, "acquire_overflow_defer": False}
+            _release(task)
+            if state["staged_bytes"]:
+                return _defer(state, task)
+            return _terminal_error(f"单份数据集超出本地暂存上限：{exc}")
         except RestrictedSourceError as exc:
-            reason = sanitize_error_reason(str(exc))
-            _emit(node_name, "failed", f"{task.slug} 命中受限站点：{reason}")
-            return {"current_artifact": None, "retry_count": 3, "last_error": reason, "acquire_overflow_defer": False}
-        except BaseException as exc:
-            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                raise
-            next_retry = state.get("retry_count", 0) + 1
-            reason = sanitize_error_reason(exc.args[0] if exc.args else str(exc))
-            _emit(node_name, "failed", f"{task.slug} 第 {next_retry} 次尝试失败：{reason}")
-            item_id = (state.get("item_ids") or {}).get(task.dataset_id)
-            if item_id is not None:
-                item_row = db.get(BatchItem, item_id)
-                if item_row is not None:
-                    item_row.retry_count = next_retry
-                    db.commit()
-            return {
-                "current_artifact": None,
-                "retry_count": next_retry,
-                "last_error": reason,
-                "acquire_overflow_defer": False,
-            }
+            _release(task)
+            return _terminal_error(str(exc))
+        except Exception as exc:
+            # Zenodo 已传输的部分保留供下次 Range 续传，仍计入其他任务的可用空间。
+            if not (task.download_tool == "datahugger" and any(slot.rglob("*.part"))):
+                _release(task)
+            reason = sanitize_error_reason(exc)
+            _emit(node, "failed", f"{task.slug} 第 {attempt} 次尝试失败：{reason}")
+            return {"current_artifact": None, "retry_count": attempt, "last_error": reason}
 
     def _verify_node(state: BatchGraphState) -> dict[str, Any]:
-        if state.get("acquire_overflow_defer") or state.get("last_error"):
+        if state.get("probe_action") == "defer" or state.get("last_error"):
             return {}
         task = _current_task(state)
-        tasks = (state.get("plan") or {}).get("tasks") or []
-        idx = state.get("current_index", 0)
-        staged_bytes = int(state.get("staged_bytes", 0))
-        staged_artifacts = list(state.get("staged_artifacts") or [])
+        raw = state["current_artifact"]
+        _emit("verify_checkpoint", "active", f"校验体积、SHA256 和扩展名：{task.slug}")
+        try:
+            artifact = AcquireArtifact.model_validate(raw)
+            ver = verify_runner(artifact, task.expected_extensions)
+            if not ver.passed:
+                raise ValueError(ver.failure_reason)
+            if raw.get("sha256") and raw["sha256"] != ver.sha256:
+                raise ValueError("暂存文件 SHA256 已变化，禁止上传")
+        except Exception as exc:
+            _emit("verify_checkpoint", "failed", f"{task.slug} 校验失败：{exc}")
+            if raw and raw.get("sha256"):
+                return _terminal_error(str(exc))
+            _release(task)
+            return {"retry_count": state.get("retry_count", 0) + 1, "current_artifact": None,
+                    "last_error": sanitize_error_reason(exc)}
+        staged = {**raw, "target_mirror_dir": f"{remote_root.rstrip('/')}/datasets/{task.slug}",
+                  "file_size": ver.file_size, "sha256": ver.sha256, "retry_count": state.get("retry_count", 0)}
+        row = db.get(BatchItem, state["item_ids"][task.dataset_id])
+        row.staged_artifact = json.dumps(staged, ensure_ascii=False)
+        db.commit()
+        used = _measure()
+        _emit("verify_checkpoint", "completed", f"{task.slug} 校验通过，立即上传 {ver.file_size} B")
+        return {"current_artifact": staged, "staged_bytes": used, "last_error": ""}
 
-        _emit("verify_checkpoint", "active", f"检查点校验（体积/SHA256/扩展名）：{task.slug}")
-        raw_art = state.get("current_artifact")
-        if not raw_art:
-            next_retry = state.get("retry_count", 0) + 1
-            _emit("verify_checkpoint", "failed", f"{task.slug} 缺少待校验产物")
-            return {"retry_count": next_retry, "last_error": "缺少待校验产物"}
-        artifact = AcquireArtifact.model_validate(raw_art)
-        ver = verify_runner(artifact, task.expected_extensions)
-        if not ver.passed:
-            next_retry = state.get("retry_count", 0) + 1
-            _emit("verify_checkpoint", "failed", f"{task.slug} 校验未通过：{ver.failure_reason}")
-            item_id = (state.get("item_ids") or {}).get(task.dataset_id)
-            if item_id is not None:
-                item_row = db.get(BatchItem, item_id)
-                if item_row is not None:
-                    item_row.retry_count = next_retry
-                    db.commit()
-            return {
-                "retry_count": next_retry,
-                "last_error": sanitize_error_reason(ver.failure_reason),
-            }
+    # 每次成功发布均包含全量失败记录。网盘故障时先保留本地事务，收尾再补同步。
+    pending_doc_sync = False
 
-        if ver.file_size > max_batch_bytes:
-            shutil.rmtree(staging_dir / task.slug, ignore_errors=True)
-            reason = f"单份数据集实测体积（{ver.file_size} B）超过单批容量上限（{max_batch_bytes} B），已直接登记失败"
-            _emit("verify_checkpoint", "failed", f"{task.slug}：{reason}")
-            return {"retry_count": 3, "last_error": reason}
-
-        if staged_bytes > 0 and staged_bytes + ver.file_size > max_batch_bytes:
-            shutil.rmtree(staging_dir / task.slug, ignore_errors=True)
-            remaining_ids = [int(t["dataset_id"]) for t in tasks[idx:]]
-            _emit(
-                "verify_checkpoint",
-                "completed",
-                f"{task.slug} 落盘体积（{ver.file_size} B）导致本批总量超限（{staged_bytes + ver.file_size} B > {max_batch_bytes} B），已清理暂存延后至下一批并立即整批推送",
+    def _record_failure(ds_id: int, item_id: int, reason: str, retries: int) -> None:
+        nonlocal pending_doc_sync
+        try:
+            record_terminal_failure(
+                dataset_id=ds_id, item_id=item_id, error_reason=reason, retry_count=retries,
+                db=db, storage=storage, local_docs_dir=local_docs_dir, remote_root=remote_root,
             )
-            return {
-                "last_error": "",
-                "current_artifact": None,
-                "deferred_ids": [*list(state.get("deferred_ids") or []), *remaining_ids],
-                "flush_now": True,
-                "batch_paused": True,
-            }
-
-        new_staged_bytes = staged_bytes + ver.file_size
-        staged_entry = {
-            **raw_art,
-            "dataset_id": task.dataset_id,
-            "slug": task.slug,
-            "target_mirror_dir": task.target_mirror_dir,
-            "file_size": ver.file_size,
-            "sha256": ver.sha256,
-            "retry_count": state.get("retry_count", 0),
-        }
-        new_staged_artifacts = [*staged_artifacts, staged_entry]
-        batch_row = db.get(BatchJob, batch_id)
-        if batch_row is not None:
-            batch_row.staged_bytes = new_staged_bytes
-            db.commit()
-
-        is_last = idx + 1 >= len(tasks)
-        hit_cap = new_staged_bytes >= max_batch_bytes
-        deferred = list(state.get("deferred_ids") or [])
-        if hit_cap and not is_last:
-            deferred.extend(int(t["dataset_id"]) for t in tasks[idx + 1 :])
-
-        flush_now = is_last or hit_cap
-        _emit(
-            "verify_checkpoint",
-            "completed",
-            f"{task.slug} 校验通过（{ver.file_size} B，本批累计暂存 {new_staged_bytes} / {max_batch_bytes} B）",
-        )
-        return {
-            "last_error": "",
-            "current_artifact": staged_entry,
-            "staged_bytes": new_staged_bytes,
-            "staged_artifacts": new_staged_artifacts,
-            "deferred_ids": deferred,
-            "flush_now": flush_now,
-            "batch_paused": flush_now,
-        }
+        except (StorageError, DocSyncPublishError, httpx.HTTPError, OSError) as exc:
+            pending_doc_sync = True
+            _emit("record_failure", "failed", f"失败记录已保存在本机，网盘待同步：{sanitize_error_reason(exc)}")
+        else:
+            pending_doc_sync = False
+            _emit("record_failure", "failed", f"数据集 {ds_id} 获取失败，已同步失败记录：{reason}")
 
     def _push_node(state: BatchGraphState) -> dict[str, Any]:
-        staged_list = list(state.get("staged_artifacts") or [])
-        if not staged_list:
-            return {"staged_artifacts": []}
-
-        succeeded = list(state.get("succeeded_ids") or [])
-        failed = list(state.get("failed_ids") or [])
-        item_ids = state.get("item_ids") or {}
-
-        _emit("push_via_openlist", "active", f"国内网整批上传 {len(staged_list)} 份已校验数据集至百度网盘 SVIP 并同步三文档...")
-        for art in staged_list:
-            ds_id = int(art["dataset_id"])
-            slug = str(art["slug"])
-            local_path = Path(art["local_path"])
-            item_id = int(item_ids[ds_id])
-            target_mirror_path = f"{str(art['target_mirror_dir']).rstrip('/')}/{local_path.name}"
-
-            retrying = Retrying(
-                stop=stop_after_attempt(3),
-                wait=wait_fixed(upload_retry_wait_seconds),
-                retry=retry_if_exception_type((StorageError, DocSyncPublishError)),
-                reraise=True,
-            )
+        nonlocal pending_doc_sync
+        art = state["current_artifact"]
+        task = _current_task(state)
+        ds_id = task.dataset_id
+        local_path = Path(art["local_path"])
+        item_id = state["item_ids"][ds_id]
+        target = f"{art['target_mirror_dir']}/{local_path.name}"
+        _emit("push_via_openlist", "active", f"正在上传 {task.slug} 并同步网盘清单")
+        for attempt in range(1, 4):
             try:
-                for attempt in retrying:
-                    with attempt:
-                        try:
-                            ds = db.get(Dataset, ds_id)
-                            item_row = db.get(BatchItem, item_id)
-                            assert ds is not None and item_row is not None
-                            now = _utcnow()
-                            ds.status = "downloaded"
-                            ds.mirror_path = target_mirror_path
-                            ds.file_size = int(art["file_size"])
-                            ds.sha256 = str(art["sha256"])
-                            ds.downloaded_at = now
-                            ds.updated_at = now
-                            item_row.checkpoint_ok = True
-                            item_row.retry_count = int(art.get("retry_count", 0))
-                            item_row.executed_at = now
-                            db.flush()
-                            publish_dataset(
-                                db,
-                                storage,
-                                ds_id,
-                                local_path,
-                                local_docs_dir,
-                                remote_root=remote_root,
-                            )
-                            db.commit()
-                        except Exception:
-                            db.rollback()
-                            raise
-                succeeded.append(ds_id)
-                _emit("push_via_openlist", "completed", f"已上传 SVIP 并同步权威清单：{slug}")
-            except (StorageError, DocSyncPublishError) as exc:
-                _emit("record_failure", "failed", f"{slug} 网盘上传失败：{exc}")
-                record_terminal_failure(
-                    dataset_id=ds_id,
-                    item_id=item_id,
-                    error_reason=f"网盘上传或清单强同步连续 3 次失败: {exc}",
-                    retry_count=3,
-                    db=db,
-                    storage=storage,
-                    local_docs_dir=local_docs_dir,
-                    remote_root=remote_root,
-                )
-                failed.append(ds_id)
-
-        return {
-            "staged_artifacts": [],
-            "succeeded_ids": succeeded,
-            "failed_ids": failed,
-        }
+                ds = db.get(Dataset, ds_id)
+                item_row = db.get(BatchItem, item_id)
+                assert ds is not None and item_row is not None
+                now = _utcnow()
+                ds.status = "downloaded"
+                ds.mirror_path = target
+                ds.file_size = int(art["file_size"])
+                ds.sha256 = str(art["sha256"])
+                ds.downloaded_at = ds.updated_at = now
+                item_row.checkpoint_ok = True
+                item_row.retry_count = int(art["retry_count"])
+                item_row.executed_at = now
+                for log in db.exec(select(FailureLog).where(
+                    FailureLog.dataset_id == ds_id, FailureLog.resolved.is_(False)
+                )):
+                    log.resolved = True
+                for saved in db.exec(select(BatchItem).where(
+                    BatchItem.dataset_id == ds_id, BatchItem.staged_artifact.is_not(None)
+                )):
+                    saved.staged_artifact = None
+                db.flush()
+                publish_dataset(db, storage, ds_id, local_path, local_docs_dir, remote_root=remote_root)
+                db.commit()
+                break
+            except Exception as exc:
+                db.rollback()
+                _emit("push_via_openlist", "failed", f"{task.slug} 第 {attempt} 次上传失败：{sanitize_error_reason(exc)}")
+                if attempt == 3:
+                    _record_failure(ds_id, item_id, f"网盘上传或清单强同步连续 3 次失败: {exc}", 3)
+                    return {"failed_ids": [*state["failed_ids"], ds_id], "staged_bytes": _measure()}
+                if upload_retry_wait_seconds:
+                    time.sleep(upload_retry_wait_seconds)
+        pending_doc_sync = False
+        used = _release(task)
+        _emit("push_via_openlist", "completed", f"已上传并同步清单：{task.slug}，当前暂存 {used} B")
+        return {"succeeded_ids": [*state["succeeded_ids"], ds_id], "staged_bytes": used}
 
     def _failure_node(state: BatchGraphState) -> dict[str, Any]:
-        task = _current_task(state)
-        _emit("record_failure", "failed", f"{task.slug} 失败已终止，已强同步《失败记录.md》")
-        item_id = (state.get("item_ids") or {})[task.dataset_id]
-        record_terminal_failure(
-            dataset_id=task.dataset_id,
-            item_id=item_id,
-            error_reason=state.get("last_error", ""),
-            retry_count=state.get("retry_count", 3),
-            db=db,
-            storage=storage,
-            local_docs_dir=local_docs_dir,
-            remote_root=remote_root,
-        )
-        return {"failed_ids": [*state.get("failed_ids", []), task.dataset_id]}
+        ds_id = state["plan"]["tasks"][state["current_index"]]["dataset_id"]
+        _record_failure(ds_id, state["item_ids"][ds_id], state.get("last_error", ""), state.get("retry_count", 3))
+        return {"failed_ids": [*state.get("failed_ids", []), ds_id]}
 
     def _pause_node(state: BatchGraphState) -> dict[str, Any]:
-        staged_bytes = int(state.get("staged_bytes", 0))
-        _emit(
-            "pause_and_cleanup",
-            "active",
-            f"本批次整批推送收官（暂存占用 {staged_bytes} B / 上限 {max_batch_bytes} B），已暂停等待清空本地暂存目录",
-        )
-        batch_row = db.get(BatchJob, batch_id)
-        if batch_row is not None:
-            batch_row.status = "paused_cleanup"
-            batch_row.staged_bytes = staged_bytes
-            batch_row.staging_cleared = False
-            db.commit()
-        return {"batch_paused": True}
+        nonlocal pending_doc_sync
+        if pending_doc_sync:
+            try:
+                render_and_publish(db, storage, local_docs_dir, remote_root=remote_root)
+                pending_doc_sync = False
+            except (StorageError, DocSyncPublishError, httpx.HTTPError, OSError) as exc:
+                _emit("record_failure", "failed", f"网盘补同步失败，请保留暂存并检查网盘：{sanitize_error_reason(exc)}")
+        final = get_staging_status(staging_dir)
+        row = db.get(BatchJob, batch_id)
+        assert row is not None
+        row.staged_bytes = final.total_bytes
+        row.staging_cleared = final.is_empty
+        row.status = "completed"
+        row.finished_at = _utcnow()
+        db.commit()
+        _emit("pause_and_cleanup", "completed", f"队列已结束，剩余暂存 {final.total_bytes} B")
+        return {"batch_paused": False, "staged_bytes": final.total_bytes}
 
     with open_sqlite_checkpointer(checkpoint_db_path) as saver:
         graph = build_batch_graph(
             checkpointer=saver,
+            gate_fn=lambda _: {"gate_blocked": False},
             plan_fn=_plan_node,
             probe_fn=_probe_node,
             download_fn=lambda s: _run_acquire(s, "direct_download"),
@@ -1066,7 +978,18 @@ def run_batch(
         max_batch_bytes=max_batch_bytes,
         staging_cleared=bool(batch_row.staging_cleared),
         gate_blocked=bool(final_state.get("gate_blocked", False)),
+        pending_doc_sync=pending_doc_sync,
     )
+
+
+def release_interrupted_batch(db: Session, batch_id: str) -> None:
+    """后台任务异常退出时释放执行锁，保留已提交的检查点和暂存文件。"""
+    db.rollback()
+    job = db.get(BatchJob, batch_id)
+    if job is not None and job.status in ("planning", "running"):
+        job.status = "failed"
+        job.finished_at = _utcnow()
+        db.commit()
 
 
 def _validate_staging_root(staging_dir: Path | None) -> Path:
@@ -1112,7 +1035,13 @@ def get_staging_status(staging_dir: Path | None, db: Session | None = None) -> S
     if db is not None:
         batch_paused = db.exec(select(BatchJob).where(BatchJob.status == "paused_cleanup")).first() is not None
 
+    can_start = all(
+        _TASK_DIR.fullmatch(name) and (root / name).is_dir()
+        and not (root / name).is_symlink() and (root / name).resolve().parent == root
+        for name in remaining
+    )
     return StagingStatus(
+        can_start=can_start,
         staging_dir=str(root),
         is_empty=len(remaining) == 0,
         file_count=file_count,

@@ -167,9 +167,9 @@
 
       <footer class="ts-card" style="margin-top:20px;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;font-size:12.5px;">
         <span class="{% if health.staging_empty %}text-ok{% else %}text-err{% endif %}">
-          {% if health.staging_empty %}● 专用暂存目录为空 · 允许下一批次{% else %}● 暂存目录非空 · 批次已锁定{% endif %}
+          {% if health.staging_empty %}● 专用暂存目录为空 · 允许下一批次{% else %}● 暂存目录非空 · 查看流水线进度{% endif %}
         </span>
-        <span class="text-muted">待下载队列：{{ health.pending_count }} 份 · 单批容量上限 80 GB</span>
+        <span class="text-muted">待下载队列：{{ health.pending_count }} 份 · 本地暂存上限 80 GB</span>
       </footer>
     </div>
   </div>

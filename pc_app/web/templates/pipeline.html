@@ -8,16 +8,17 @@
 
 {% block content %}
 <div class="ts-container" style="padding-top:20px;padding-bottom:40px;">
-  {% if not staging.is_empty %}
+  {% set busy = pipeline_state.running or (latest_batch and latest_batch.status == "running") %}
+  {% if not staging.can_start and not busy %}
   <div class="ts-card" style="background:#3B2127;border-color:#8B3D47;margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;gap:12px;">
     <div>
       <strong class="text-err">空目录闸门已锁定 · 暂存目录非空</strong>
       <span class="text-secondary" style="font-size:13px;margin-left:10px;">
-        目录 {{ staging.staging_dir }} 尚有 {{ staging.remaining_entries|length }} 个残留项（{{ staging.remaining_entries|join(", ") }}），禁止启动新批次，请先执行清空校验。
+        目录 {{ staging.staging_dir }} 尚有 {{ staging.remaining_entries|length }} 项（{{ staging.remaining_entries|join(", ") }}）。请核对网盘上传结果，清空会删除未上传的本地文件。
       </span>
     </div>
     <button type="button" class="btn-solid btn-solid--positive btn-solid--sm"
-      onclick="tsPostJson('/api/staging/cleanup', {}, d => d.is_empty ? '暂存目录已清空检空通过（0 B）！' : '目录仍有残留，请重试').then(d => { if (d) setTimeout(() => location.reload(), 500); })">强制清空暂存目录并检空</button>
+      onclick="if (!confirm('将删除全部本地暂存文件，包括未上传文件和下载断点。确定继续？')) return; tsPostJson('/api/staging/cleanup', {}, d => d.is_empty ? '暂存目录已清空检空通过（0 B）！' : '目录仍有残留，请重试').then(d => { if (d) setTimeout(() => location.reload(), 500); })">强制清空暂存目录并检空</button>
   </div>
   {% endif %}
 
@@ -34,7 +35,7 @@
             <span class="text-muted" style="font-size:11.5px;">共 {{ latest_items|length }} 项 · 滑动浏览</span>
             {% endif %}
           </div>
-          {% if latest_batch %}
+          {% if latest_batch and not busy %}
           <button type="button" class="btn-solid btn-solid--secondary btn-solid--xs" style="flex-shrink:0;"
             title="清空当前批次列表并恢复未完成项"
             onclick="tsPostJson('/api/pipeline/clear-stale', {clear_fetched_papers:false, reset_cursors:false, clear_batch_history:true}, d => '已清空批次列表（清理 ' + d.removed_batches + ' 个批次）').then(d => { if (d) setTimeout(() => location.reload(), 400); })">清空</button>
@@ -45,7 +46,7 @@
           {% for it in latest_items %}
           {% set is_failed = (not it.checkpoint_ok) and (it.executed_at or it.retry_count > 0) %}
           <button type="button"
-            class="batch-item-row {% if it.checkpoint_ok %}text-ok{% elif is_failed %}text-err{% else %}text-secondary{% endif %}"
+            data-item-id="{{ it.item_id }}" class="batch-item-row {% if it.checkpoint_ok %}text-ok{% elif is_failed %}text-err{% else %}text-secondary{% endif %}"
             title="{{ it.dataset_name }}"
             hx-get="/partials/pipeline/job-log/{{ it.item_id }}"
             hx-target="#pipeline-bottom-panel" hx-swap="innerHTML">
@@ -57,7 +58,7 @@
           {% endfor %}
         </div>
         {% else %}
-        <p class="text-muted" style="margin:0;font-size:12.5px;">暂无运行批次与检查点记录，满 80 GB 或本轮队列下载完毕自动推送百度网盘。</p>
+        <p class="text-muted" style="margin:0;font-size:12.5px;">暂无运行批次与检查点记录，每份校验通过后立即上传，成功后自动释放暂存空间。</p>
         {% endif %}
       </div>
 
@@ -67,7 +68,7 @@
           <span id="fetched-papers-count" class="text-secondary" style="font-weight:600;">{{ fetched_papers_count }} 篇</span>
         </div>
         <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:8px;">
-          <span class="text-secondary">可自动下载队列</span>
+          <span class="text-secondary">有链接的候选</span>
           <span id="pending-queue-text" class="text-ok">{{ actionable_pending_count }} 份</span>
         </div>
         <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:6px;">
@@ -88,11 +89,11 @@
           onclick="tsPostJson('/api/papers/fetch', {source_keys:['openalex_iclr','openalex_tkde'], keywords:['time series forecasting benchmark dataset']}, d => '已启动论文拉取与 AI 数据集挖掘（' + d.sources_count + ' 个学术源），上方步骤与下方日志将实时高亮更新！').then(d => { if (d) { window.dispatchEvent(new CustomEvent('ts-show-live-logs')); if (window.tsPollPipelineState) window.tsPollPipelineState(); } })">立即拉取新论文</button>
         <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm"
           onclick="tsPostJson('/api/enrich/trigger', {}, d => 'AI 联网补全完成：扫描 ' + d.scanned + ' 份，补全 ' + d.enriched + ' 份，失败 ' + d.failed + ' 份').then(d => { if (d) window.dispatchEvent(new CustomEvent('ts-show-live-logs')); })">触发 AI 联网补全</button>
-        <button type="button" class="btn-solid btn-solid--positive btn-solid--sm"
-          onclick="tsPostJson('/api/staging/cleanup', {}, d => d.is_empty ? '暂存目录已清空检空通过（0 B），已放行下一批次！' : '尚有残留文件，请重试').then(d => { if (d) setTimeout(() => location.reload(), 600); })">清空暂存并检空</button>
+        <button type="button" data-idle-only {% if busy %}disabled{% endif %} class="btn-solid btn-solid--positive btn-solid--sm"
+          onclick="if (!confirm('将删除全部本地暂存文件，包括未上传文件和下载断点。确定继续？')) return; tsPostJson('/api/staging/cleanup', {}, d => d.is_empty ? '暂存目录已清空检空通过（0 B），已放行下一批次！' : '尚有残留文件，请重试').then(d => { if (d) setTimeout(() => location.reload(), 600); })">删除全部暂存文件</button>
         <button type="button" class="btn-solid btn-solid--primary btn-solid--sm"
           onclick="tsPostJson('/api/sync/publish', {}, d => '三份权威文档已推送至百度网盘 SVIP（' + (d.uploaded_files ? d.uploaded_files.length : 0) + ' 个文件）')">重渲染三文档推网盘</button>
-        <button type="button" class="btn-solid btn-solid--danger btn-solid--xs" style="margin-top:4px;"
+        <button type="button" data-idle-only {% if busy %}disabled{% endif %} class="btn-solid btn-solid--danger btn-solid--xs" style="margin-top:4px;"
           onclick="tsPostJson('/api/pipeline/clear-stale', {clear_fetched_papers:true, reset_cursors:true, clear_batch_history:true}, d => '已清空进度与批次列表：清理批次 ' + d.removed_batches + ' 个、重置游标 ' + d.reset_cursors + ' 个、清空待解析论文 ' + d.cleared_papers + ' 篇').then(d => { if (d) setTimeout(() => location.reload(), 450); })">重置拉取进度与清空队列</button>
       </div>
     </aside>
@@ -102,18 +103,37 @@
       <section class="ts-card" style="min-height:72px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
         <div style="display:flex;flex-wrap:wrap;gap:16px;font-size:13px;align-items:center;">
           <span>状态：<strong id="pipeline-status-text">{{ "执行中" if pipeline_state.running else (latest_batch.status if latest_batch else "空闲等待") }}</strong></span>
-          <span class="{% if staging.is_empty %}text-ok{% else %}text-err{% endif %}">
-            暂存闸门：{% if staging.is_empty %}0 B 放行{% else %}残留 {{ staging.remaining_entries|length }} 项锁定{% endif %}
+          <span id="staging-gate" class="{% if busy or staging.can_start %}text-ok{% else %}text-err{% endif %}">
+            {% if busy %}逐份校验、上传，成功后自动释放空间{% elif staging.is_empty %}暂存目录为空{% else %}保留未完成文件，其他任务可继续{% endif %}
           </span>
-          <span id="pipeline-pending-summary" class="text-muted">可下载：{{ actionable_pending_count }} 份 · 暂存容量：{{ "%.2f"|format(staging_used_gb) }} / {{ "%.2f"|format(max_batch_gb) }} GB</span>
+          <span id="pipeline-pending-summary" class="text-muted">有链接：{{ actionable_pending_count }} 份 · 暂存容量：{{ "%.2f"|format(staging_used_gb) }} / {{ "%.2f"|format(max_batch_gb) }} GB</span>
           <span id="pipeline-live-detail" class="text-secondary" style="font-size:12.5px;">{{ pipeline_state.current_detail }}</span>
         </div>
         <div style="display:flex;gap:12px;">
           <button type="button" class="btn-solid btn-solid--primary btn-solid--sm"
-            {% if not staging.is_empty %}disabled title="请先清空暂存目录"{% endif %}
+            id="trigger-batch" {% if not staging.can_start or busy %}disabled{% endif %}
             onclick="tsPostJson('/api/batches/trigger', {dataset_ids: null}, d => '已受理批次 ' + d.batch_id + '（共 ' + d.dataset_ids.length + ' 份），可在下方查看执行日志！').then(d => { if (d) { window.dispatchEvent(new CustomEvent('ts-show-live-logs')); if (window.tsPollPipelineState) window.tsPollPipelineState(); } })">触发新批次</button>
           <button type="button" class="btn-solid btn-solid--secondary btn-solid--sm"
             onclick="tsPostJson('/api/sync/publish', {}, d => '已同步三文档至百度网盘 SVIP（' + (d.uploaded_files ? d.uploaded_files.length : 0) + ' 个文件）').then(d => { if (d) window.dispatchEvent(new CustomEvent('ts-show-live-logs')); })">同步三文档</button>
+        </div>
+      </section>
+
+      <!-- 当前文件实时下载进度条（下载大文件时自动展开，支持断点续传状态、百分比、网速与 ETA） -->
+      <section id="download-progress-card" class="ts-card" style="display:none;padding:14px 18px;border-color:#4D96A6;">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;font-size:13px;">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <strong id="download-progress-title" style="color:#FFFFFF;">正在下载...</strong>
+            <span id="download-progress-resume-badge" class="ts-pill ts-pill--ok" style="display:none;">断点续传</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:14px;font-size:12.5px;">
+            <span id="download-progress-bytes" class="text-secondary">0.00 MB</span>
+            <span id="download-progress-speed" class="text-ok" style="font-weight:600;">0.00 MB/s</span>
+            <span id="download-progress-eta" class="text-muted"></span>
+            <strong id="download-progress-pct" style="color:#FFFFFF;">0%</strong>
+          </div>
+        </div>
+        <div style="height:10px;background:#16181D;border-radius:5px;overflow:hidden;border:1px solid #343A46;">
+          <div id="download-progress-bar" style="height:100%;width:0%;background:#3B7682;transition:width 300ms ease;"></div>
         </div>
       </section>
 
@@ -135,7 +155,7 @@
           <span class="pipe-arrow">→</span>
           <div class="pipe-stage" data-stage-id="code_dedup"><span class="pipe-stage-dot"></span><span>⑤ 代码判重入库</span></div>
           <span class="pipe-arrow">→</span>
-          <div class="pipe-stage" data-stage-id="batch_sync"><span class="pipe-stage-dot"></span><span>⑥ 满 80 GB / 队空推 SVIP</span></div>
+          <div class="pipe-stage" data-stage-id="batch_sync"><span class="pipe-stage-dot"></span><span>⑥ 逐份校验并上传</span></div>
         </div>
 
         <svg id="dag-svg" width="100%" height="230" preserveAspectRatio="xMidYMid meet" role="img" aria-label="流水线节点拓扑图"></svg>
@@ -284,7 +304,27 @@
         }
       });
 
+      for (const item of st.items || []) {
+        const row = document.querySelector('[data-item-id="' + item.item_id + '"]');
+        if (!row) continue;
+        row.classList.toggle("text-ok", item.checkpoint_ok);
+        row.classList.toggle("text-err", item.failed);
+        row.classList.toggle("text-secondary", !item.failed && !item.checkpoint_ok);
+        row.querySelector(".batch-item-badge").textContent = item.checkpoint_ok ? "已上传"
+          : item.failed ? (item.retained ? "待重传" : "已跳过") : item.retained ? "待上传" : "待执行";
+      }
       const statusEl = document.getElementById("pipeline-status-text");
+      const busy = st.running || st.latest_batch_status === "running";
+      document.querySelectorAll("[data-idle-only]").forEach(btn => { btn.disabled = busy; });
+      const trigger = document.getElementById("trigger-batch");
+      if (trigger) trigger.disabled = busy || st.staging_can_start === false;
+      const gate = document.getElementById("staging-gate");
+      if (gate) {
+        gate.className = busy || st.staging_can_start ? "text-ok" : "text-err";
+        gate.textContent = st.latest_batch_status === "running"
+          ? "逐份校验、上传，成功后自动释放空间"
+          : st.staging_empty ? "暂存目录为空" : st.staging_can_start ? "保留未完成文件，其他任务可继续" : "有未知文件，请先检查暂存目录";
+      }
       if (statusEl) {
         statusEl.textContent = st.running ? "执行中" : (st.latest_batch_status || "空闲等待");
         statusEl.className = st.running ? "text-ok" : "";
@@ -314,10 +354,55 @@
       if (capText) capText.textContent = usedGb + " / " + maxGb + " GB";
       if (capBar) capBar.style.width = pct + "%";
       if (pendSum && typeof st.pending_count === "number") {
-        pendSum.textContent = "可下载：" + actionable + " 份 · 暂存容量：" + usedGb + " / " + maxGb + " GB";
+        pendSum.textContent = "有链接：" + actionable + " 份 · 暂存容量：" + usedGb + " / " + maxGb + " GB";
       }
       if (missEl && typeof st.missing_url_pending_count === "number") {
         missEl.textContent = st.missing_url_pending_count + " 份";
+      }
+
+      const dlCard = document.getElementById("download-progress-card");
+      const dl = st.download_progress;
+      if (dlCard) {
+        if (dl && dl.active) {
+          dlCard.style.display = "block";
+          const fmtBytes = (b) => {
+            if (b >= 1024 * 1024 * 1024) return (b / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+            if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MB";
+            return (b / 1024).toFixed(1) + " KB";
+          };
+          const titleEl = document.getElementById("download-progress-title");
+          const bytesEl = document.getElementById("download-progress-bytes");
+          const speedEl = document.getElementById("download-progress-speed");
+          const etaEl = document.getElementById("download-progress-eta");
+          const pctEl = document.getElementById("download-progress-pct");
+          const barEl = document.getElementById("download-progress-bar");
+          const resBadge = document.getElementById("download-progress-resume-badge");
+          if (titleEl) titleEl.textContent = "正在下载：" + (dl.slug || "") + " (" + (dl.filename || "") + ")";
+          if (bytesEl) bytesEl.textContent = fmtBytes(dl.downloaded_bytes || 0) + (dl.total_bytes ? " / " + fmtBytes(dl.total_bytes) : " / 未知总大小");
+          if (speedEl) speedEl.textContent = fmtBytes(dl.speed_bps || 0) + "/s";
+          if (etaEl) {
+            if (typeof dl.eta_seconds === "number" && dl.eta_seconds > 0) {
+              const mins = Math.floor(dl.eta_seconds / 60);
+              const secs = dl.eta_seconds % 60;
+              etaEl.textContent = "剩余约 " + (mins > 0 ? mins + "分" + secs + "秒" : secs + "秒");
+            } else {
+              etaEl.textContent = "";
+            }
+          }
+          const pctVal = typeof dl.percent === "number" ? dl.percent : 100;
+          if (pctEl) pctEl.textContent = typeof dl.percent === "number" ? dl.percent.toFixed(1) + "%" : "流式下载中";
+          if (barEl) barEl.style.width = Math.min(Math.max(pctVal, 2), 100) + "%";
+          if (resBadge) {
+            if ((dl.resumed_from_bytes || 0) > 0) {
+              resBadge.style.display = "inline-flex";
+              resBadge.textContent = "已断点续传 (" + fmtBytes(dl.resumed_from_bytes) + ")";
+            } else {
+              resBadge.style.display = "none";
+            }
+          }
+        } else {
+          dlCard.style.display = "none";
+        }
       }
     }
 

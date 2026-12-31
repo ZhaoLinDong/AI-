@@ -9,6 +9,7 @@ from typing import Protocol
 import httpx
 import openai
 from ddgs import DDGS
+from ddgs.exceptions import DDGSException, TimeoutException as DDGSTimeout
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import or_
 from sqlmodel import Session, select
@@ -17,7 +18,7 @@ from tenacity import Retrying, retry_if_exception_type, stop_after_attempt, wait
 from pc_app.db import Dataset, DatasetAlias, Paper, PaperDataset
 from pc_app.pipeline.ai_extractor import StructuredAIClient
 from pc_app.pipeline.doc_sync import render_and_publish, render_local_docs
-from shared.config import ProxyConfig
+from shared.config import HttpClientFactory, ProxyConfig
 from shared.openlist_client import StorageAdapter
 from shared.schemas import DatasetDTO, DatasetEnrichment, STANDARD_TS_DOMAINS
 
@@ -129,22 +130,45 @@ def search_dataset_background(
     if _CJK_RE.search(dataset_name):
         query = f'"{dataset_name}" 时间序列 数据集 forecasting'
     else:
-        alias_hint = f' "{aliases[0]}"' if aliases else ""
+        alias = next((a for a in aliases if a.casefold() != dataset_name.casefold()), "")
+        alias_hint = f' "{alias}"' if alias else ""
         query = f'"{dataset_name}"{alias_hint} time series dataset forecasting'
 
     retrying = Retrying(
         stop=stop_after_attempt(3),
         wait=wait_fixed(retry_wait_seconds),
-        retry=retry_if_exception_type((TimeoutError, httpx.TimeoutException)),
+        retry=retry_if_exception_type((TimeoutError, httpx.TimeoutException, DDGSTimeout)),
         reraise=True,
     )
     try:
         for attempt in retrying:
             with attempt:
                 return client.search(query, max_results=max_results, proxy_url=proxy_url)
-    except (TimeoutError, httpx.TimeoutException) as exc:
+    except (TimeoutError, httpx.TimeoutException, DDGSTimeout) as exc:
         raise EnrichTimeoutError(f"联网检索数据集 {dataset_name} 超时（重试 3 次失败）: {exc}") from exc
+    except DDGSException as exc:
+        if "no results" in str(exc).lower():
+            return []
+        raise EnrichValidationError(f"检索 {dataset_name} 失败：{exc}") from exc
     return []
+
+
+def _uci_metadata(url: str, proxy_cfg: ProxyConfig | None) -> list[SearchSnippet]:
+    match = re.match(r"https?://archive[.]ics[.]uci[.]edu/dataset/(\d+)(?:/|$)", url)
+    if not match:
+        return []
+    try:
+        with HttpClientFactory.build_client("overseas", proxy_cfg, timeout=12) as client:
+            response = client.get("https://archive.ics.uci.edu/api/dataset", params={"id": match[1]})
+            response.raise_for_status()
+            data = response.json()["data"]
+            if str(data["uci_id"]) != match[1]:
+                return []
+            detail = (data.get("additional_info") or {}).get("summary") or ""
+            text = f"{data.get('abstract') or ''} {detail}".strip()
+            return [SearchSnippet(title=data["name"], snippet=text[:1200], url=url)] if text else []
+    except (httpx.HTTPError, KeyError, ValueError, TypeError, AttributeError):
+        return []
 
 
 def _detect_snippet_domain_conflicts(dataset_name: str, snippets: list[SearchSnippet]) -> list[str]:
@@ -332,7 +356,8 @@ def enrich_pending_datasets(
 
         dto = _to_dto(ds, aliases)
         try:
-            snippets = search_dataset_background(
+            snippets = _uci_metadata(ds.access_url, proxy_cfg) if search_client is None else []
+            snippets = snippets or search_dataset_background(
                 ds.name,
                 aliases,
                 proxy_cfg,
@@ -352,7 +377,7 @@ def enrich_pending_datasets(
             db.commit()
             enriched += 1
             all_conflicts.extend(result.conflicts)
-        except (EnrichTimeoutError, EnrichValidationError) as exc:
+        except (EnrichTimeoutError, EnrichValidationError, openai.OpenAIError, httpx.HTTPError) as exc:
             db.rollback()
             failed += 1
             all_errors.append(f"{ds.name}: {exc}")

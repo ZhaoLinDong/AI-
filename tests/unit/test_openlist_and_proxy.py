@@ -22,6 +22,53 @@ from shared.openlist_client import OpenListClient, StorageError, StorageSizeConf
 OPENLIST_BASE = "http://127.0.0.1:5244"
 
 
+@respx.mock
+def test_incident_stream_upload_rewinds_after_gateway_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "large.bin"
+    payload = bytes(range(256)) * 1024
+    source.write_bytes(payload)
+    remote = "/datasets/large.bin"
+    bodies = []
+
+    def upload(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.read())
+        return httpx.Response(503 if len(bodies) == 1 else 200, json={"code": 200})
+
+    def no_buffer(path: Path) -> bytes:
+        pytest.fail("不可一次性将整个上传文件读入内存")
+
+    respx.put(f"{OPENLIST_BASE}/api/fs/put").mock(side_effect=upload)
+    respx.post(f"{OPENLIST_BASE}/api/fs/get").respond(
+        200, json={"code": 200, "data": {"name": source.name, "size": len(payload)}})
+    monkeypatch.setattr(Path, "read_bytes", no_buffer)
+    client = OpenListClient(token="tok", retry_wait_seconds=0, throttle_seconds=0)
+    try:
+        assert client.upload_file(source, remote).size == len(payload)
+        assert bodies == [payload, payload]
+    finally:
+        client.close()
+
+
+@respx.mock
+def test_incident_stream_download_cleans_partial_on_disconnect(tmp_path: Path) -> None:
+    class Interrupted(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"partial"
+            raise httpx.ReadError("disconnected")
+
+    dest = tmp_path / "local.bin"
+    dest.write_bytes(b"original")
+    respx.post(f"{OPENLIST_BASE}/api/fs/get").respond(
+        200, json={"code": 200, "data": {"name": dest.name, "size": 999}})
+    respx.get(f"{OPENLIST_BASE}/d/large.bin").mock(return_value=httpx.Response(200, stream=Interrupted()))
+    client = OpenListClient(token="tok", retry_wait_seconds=0, throttle_seconds=0)
+    with pytest.raises(StorageError):
+        client.download_to("/large.bin", dest)
+    client.close()
+    assert dest.read_bytes() == b"original"
+    assert not (tmp_path / "local.bin.part").exists()
+
+
 # ---------------------------------------------------------------------------
 # 1. [正常输入] EP 等价类：动态代理热切、海内外双通道与 OpenList 6 接口全链路
 # ---------------------------------------------------------------------------
@@ -327,3 +374,17 @@ def test_tc_t04_st_002_persistent_timeout_exhausts_3_retries_and_falls_back(pers
         client.get_meta("/ts_dataset_mirror/catalog.json")
     assert route.call_count == 3
     client.close()
+
+
+@respx.mock
+def test_streaming_openlist_retries_temporary_500_on_read(tmp_path: Path) -> None:
+    respx.post(f"{OPENLIST_BASE}/api/fs/get").respond(
+        200, json={"code": 200, "data": {"name": "catalog.json", "size": 2}})
+    route = respx.get(f"{OPENLIST_BASE}/d/catalog.json").mock(
+        side_effect=[httpx.Response(500), httpx.Response(200, content=b"{}")])
+    client = OpenListClient(token="tok", retry_wait_seconds=0, throttle_seconds=0)
+    try:
+        path = client.download_to("/catalog.json", tmp_path / "catalog.json")
+        assert route.call_count == 2 and path.read_bytes() == b"{}"
+    finally:
+        client.close()

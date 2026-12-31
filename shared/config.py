@@ -109,13 +109,14 @@ class HttpClientFactory:
         proxy_cfg: ProxyConfig | None = None,
         timeout: float = 30.0,
     ) -> httpx.Client:
+        granular_timeout = httpx.Timeout(connect=min(15.0, timeout), read=timeout, write=timeout, pool=min(15.0, timeout))
         if channel == "domestic":
             if proxy_cfg is not None:
                 raise ValueError("国内直连通道禁止传入海外代理配置。")
             return httpx.Client(
                 proxy=None,
                 trust_env=False,
-                timeout=timeout,
+                timeout=granular_timeout,
                 follow_redirects=True,
                 headers=HttpClientFactory._DEFAULT_HEADERS,
             )
@@ -124,7 +125,7 @@ class HttpClientFactory:
         return httpx.Client(
             proxy=proxy_url,
             trust_env=False,
-            timeout=timeout,
+            timeout=granular_timeout,
             follow_redirects=True,
             headers=HttpClientFactory._DEFAULT_HEADERS,
         )

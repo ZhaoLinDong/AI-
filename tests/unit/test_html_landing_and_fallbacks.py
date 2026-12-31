@@ -89,6 +89,28 @@ class _ScriptedAI:
 
 
 @respx.mock
+def test_incident_noaa_station_is_not_global_dataset(tmp_path: Path) -> None:
+    url = "https://www.ncei.noaa.gov/data/global-summary-of-the-day/access/2024/"
+    respx.get(url).respond(200, html='<a href="00826099999.csv">station</a><a href="01001099999.csv">station</a>')
+    station = respx.get(url + "00826099999.csv").respond(200, content=b"STATION,DATE")
+    with pytest.raises(AcquireError, match="站点"):
+        execute_direct_download(_plan(source_url=url), tmp_path, PROXY)
+    assert not station.called
+
+
+@respx.mock
+def test_incident_zenodo_timeout_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected(**kwargs: Any) -> Path:
+        pytest.fail("Zenodo 超时后不应进入无超时限制的下载器")
+
+    monkeypatch.setattr(acq_mod, "_default_datahugger_download", unexpected)
+    respx.get("https://zenodo.org/api/records/5712933").mock(side_effect=httpx.ReadTimeout("timeout"))
+    item = _plan(source_url="https://zenodo.org/records/5712933", download_tool="datahugger")
+    with pytest.raises(acq_mod.AcquireTimeoutError, match="Zenodo"):
+        execute_direct_download(item, tmp_path, PROXY, retry_wait_seconds=0)
+
+
+@respx.mock
 def test_tc_html_ep_001_datahugger_unsupported_protocol_falls_back_to_httpx_uci_resolver(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

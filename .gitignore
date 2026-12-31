@@ -15,6 +15,10 @@ workspace_data/db/*.db
 workspace_data/db/*.db-shm
 workspace_data/db/*.db-wal
 workspace_data/db/*.sqlite*
+workspace_data/db/before_streaming/
+workspace_data/db/*.log
+workspace_data/lab_cache/
+workspace_data/lab_downloads/
 workspace_data/raw_pdfs/*
 !workspace_data/raw_pdfs/.gitkeep
 workspace_data/staging_datasets/*

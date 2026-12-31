@@ -11,6 +11,7 @@ import httpx
 from fastapi import APIRouter, BackgroundTasks, Body, File, Form, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
+from fastapi_problem.error import Problem
 from markdown_it import MarkdownIt
 from pydantic import BaseModel, ValidationError
 from sqlmodel import Session, select
@@ -588,7 +589,12 @@ def pipeline_live_state(request: Request) -> dict[str, Any]:
         fetched_papers_count = len(list(session.exec(select(Paper).where(Paper.status == "fetched")).all()))
         staging = get_staging_status(request.app.state.staging_dir, db=session)
         latest_batch = session.exec(select(BatchJob).order_by(BatchJob.created_at.desc())).first()
+        items = session.exec(select(BatchItem).where(BatchItem.batch_id == latest_batch.batch_id)).all() if latest_batch else []
     return {
+        "items": [{"item_id": it.item_id, "checkpoint_ok": it.checkpoint_ok,
+                   "failed": it.executed_at is not None and not it.checkpoint_ok,
+                   "retained": bool(it.staged_artifact)} for it in items],
+        "staging_can_start": staging.can_start,
         "running": bool(state.get("running", False)),
         "active_stage": state.get("active_stage"),
         "completed_stages": list(state.get("completed_stages") or []),
@@ -602,6 +608,7 @@ def pipeline_live_state(request: Request) -> dict[str, Any]:
         "staging_empty": staging.is_empty,
         "staging_used_bytes": staging.total_bytes,
         "max_batch_bytes": DEFAULT_MAX_BATCH_BYTES,
+        "download_progress": state.get("download_progress"),
         "latest_batch_status": latest_batch.status if latest_batch is not None else "空闲等待",
         "llm_configured": request.app.state.ai_client is not None,
     }
@@ -621,6 +628,14 @@ def clear_stale_pipeline(
     restored_failed_datasets = 0
 
     with Session(request.app.state.engine) as session:
+        if (request.app.state.pipeline_state.get("running")
+                or session.exec(select(BatchJob).where(BatchJob.status == "running")).first() is not None):
+            raise Problem(
+                status=409,
+                title="Pipeline Running",
+                type_="urn:ts-mirror:problem:pipeline-running",
+                detail="流水线正在执行，不能删除批次记录或重置进度。请等待本轮结束。",
+            )
         if clear_history:
             target_batches = list(session.exec(select(BatchJob)).all())
         else:

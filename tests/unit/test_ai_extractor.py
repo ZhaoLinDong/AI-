@@ -114,6 +114,12 @@ def _valid_payload(
 # ---------------------------------------------------------------------------
 
 
+def test_incident_paper_identity_comes_from_source() -> None:
+    fake = FakeStructuredAIClient([_valid_payload("wrong", "wrong")])
+    result = extract_datasets_from_section(_bundle("oa_W42"), fake)
+    assert (result.paper_id, result.paper_title) == ("oa_W42", "Informer")
+
+
 def test_tc_t31_ep_001_two_papers_strictly_isolated_zero_history_context() -> None:
     """TC-T31-EP-001 [EP/正常输入] 连续调用 2 篇不同论文，每次独立会话 len(messages)==2，零历史泄漏。"""
     b1 = _bundle("oa_W1", "Informer")

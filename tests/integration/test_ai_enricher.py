@@ -643,3 +643,12 @@ def test_tc_t51_st_004_llm_persistent_timeout_skips_untouched_for_next_cycle(
             ai_client=_FakeAI([TimeoutError("1"), TimeoutError("2"), TimeoutError("3")]),
             retry_wait_seconds=0.0,
         )
+
+
+def test_streaming_ddgs_no_results_falls_back_to_paper_evidence() -> None:
+    from ddgs.exceptions import DDGSException
+
+    def no_results(*args):
+        raise DDGSException("No results found.")
+
+    assert search_dataset_background("Electricity", [], PROXY, search_client=_FakeSearchClient(no_results)) == []

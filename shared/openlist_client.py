@@ -75,7 +75,10 @@ class OpenListClient:
             self.authenticate()
         return {"Authorization": self.token}
 
-    def _send(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+    def _send(
+        self, method: str, path: str, *, upload: Path | None = None,
+        download: Path | None = None, **kwargs: Any,
+    ) -> httpx.Response:
         if self.throttle_seconds > 0:
             time.sleep(self.throttle_seconds)
         url = path if path.startswith("http") else f"{self.base_url}{path}"
@@ -88,14 +91,27 @@ class OpenListClient:
         try:
             for attempt in retrying:
                 with attempt:
-                    resp = self._client.request(method, url, **kwargs)
-                    if resp.status_code in (502, 503, 504):
+                    if upload is not None:
+                        # 每次重试都重新打开文件，确保从字节 0 发送。
+                        with upload.open("rb") as body:
+                            resp = self._client.request(method, url, content=body, **kwargs)
+                    elif download is not None:
+                        with self._client.stream(method, url, **kwargs) as resp:
+                            if resp.is_success:
+                                with download.open("wb") as out:
+                                    for chunk in resp.iter_bytes(chunk_size=256 * 1024):
+                                        out.write(chunk)
+                    else:
+                        resp = self._client.request(method, url, **kwargs)
+                    if resp.status_code in (502, 503, 504) or (download is not None and resp.status_code == 500):
                         raise _RetryableGatewayError(f"OpenList 网关瞬时故障 HTTP {resp.status_code}")
                     return resp
         except httpx.TimeoutException as exc:
             raise StorageError(f"OpenList 请求超时: {exc}") from exc
         except _RetryableGatewayError as exc:
             raise StorageError(str(exc)) from exc
+        except httpx.RequestError as exc:
+            raise StorageError(f"OpenList 连接失败: {exc}") from exc
         raise StorageError("OpenList 请求失败")
 
     def _parse_api_json(self, resp: httpx.Response) -> dict[str, Any]:
@@ -120,17 +136,21 @@ class OpenListClient:
         return token
 
     def upload_file(self, local_path: Path, remote_path: str, *, verify_size: bool = True) -> RemoteFileMeta:
-        content = local_path.read_bytes()
+        size = local_path.stat().st_size
         headers = {
             **self._auth_headers(),
             "File-Path": quote(remote_path, safe="/"),
-            "Content-Length": str(len(content)),
+            "Content-Length": str(size),
         }
-        resp = self._send("PUT", "/api/fs/put", headers=headers, content=content)
+        # OpenList 接收本地文件后须等待网盘端完成写入才会返回响应。
+        timeout = httpx.Timeout(self._client.timeout)
+        if timeout.read is not None:
+            timeout.read = max(timeout.read, min(1800.0, size / (4 * 1024**2)))
+        resp = self._send("PUT", "/api/fs/put", headers=headers, upload=local_path, timeout=timeout)
         self._parse_api_json(resp)
         meta = self.get_meta(remote_path)
-        if verify_size and meta.size != len(content):
-            raise StorageSizeConflictError(remote_path, expected_size=len(content), actual_size=meta.size)
+        if verify_size and meta.size != size:
+            raise StorageSizeConflictError(remote_path, expected_size=size, actual_size=meta.size)
         return meta
 
     def get_meta(self, remote_path: str) -> RemoteFileMeta:
@@ -167,13 +187,15 @@ class OpenListClient:
     def download_to(self, remote_path: str, local_dest: Path) -> Path:
         meta = self.get_meta(remote_path)
         download_url = meta.raw_url or f"{self.base_url}/d{remote_path}"
-        resp = self._send("GET", download_url, headers={"User-Agent": "pan.baidu.com"})
-        if resp.status_code >= 400:
-            raise StorageError(f"OpenList 下载失败 HTTP {resp.status_code}")
         local_dest.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = local_dest.with_name(f"{local_dest.name}.part")
-        tmp_path.write_bytes(resp.content)
-        tmp_path.replace(local_dest)
+        try:
+            resp = self._send("GET", download_url, headers={"User-Agent": "pan.baidu.com"}, download=tmp_path)
+            if not resp.is_success:
+                raise StorageError(f"OpenList 下载失败 HTTP {resp.status_code}")
+            tmp_path.replace(local_dest)
+        finally:
+            tmp_path.unlink(missing_ok=True)
         return local_dest
 
     def remove_path(self, remote_dir: str, names: list[str]) -> None:

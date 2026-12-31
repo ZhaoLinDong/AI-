@@ -85,10 +85,10 @@ def create_pc_app(
 
     # 意外断电/进程中断重启恢复：将孤儿 running 批次自动转为 paused_cleanup，避免死锁暂存清理按钮
     with Session(engine) as session:
-        orphans = list(session.exec(select(BatchJob).where(BatchJob.status == "running")).all())
+        orphans = list(session.exec(select(BatchJob).where(BatchJob.status.in_(["planning", "running"]))).all())
         if orphans:
             for oj in orphans:
-                oj.status = "paused_cleanup"
+                oj.status = "paused_cleanup" if oj.status == "running" else "failed"
             session.commit()
 
     resolved_proxy = proxy_cfg

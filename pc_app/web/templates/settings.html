@@ -65,12 +65,12 @@
             <span style="display:inline-flex;align-items:center;gap:8px;">
               <code style="font-size:12px;">{{ settings.staging_dir }}</code>
               <button type="button" class="btn-solid btn-solid--positive btn-solid--xs"
-                onclick="tsPostJson('/api/staging/cleanup', {}, d => d.is_empty ? '暂存目录已清空检空通过（0 B）！' : '暂存目录仍有残留文件，请重试')">检空</button>
+                onclick="if (!confirm('将删除所有未上传文件和下载断点，确定继续？')) return; tsPostJson('/api/staging/cleanup', {}, d => d.is_empty ? '暂存目录已清空检空通过（0 B）！' : '暂存目录仍有残留文件，请重试')">清空暂存</button>
             </span>
           </div>
           <div class="setting-row">
-            <span class="text-secondary">单批动态容量上限</span>
-            <code class="text-ok">80 GB（满 80 GB 溢出延后 / 队空自动推送）</code>
+            <span class="text-secondary">本地暂存上限</span>
+            <code class="text-ok">80 GB（每份校验后立即上传）</code>
           </div>
           <div class="setting-row">
             <span class="text-secondary">代码构建解释器</span>

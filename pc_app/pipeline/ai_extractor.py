@@ -202,6 +202,13 @@ def extract_datasets_from_section(
                         temperature=0.0,
                     )
             assert result is not None
+            # 关联键和书目信息由本地论文记录确定，模型未必知道本库的 paper_id。
+            result = result.model_copy(update={
+                "paper_id": bundle.paper_id,
+                "paper_title": bundle.paper_title,
+                "venue": bundle.venue,
+                "year": bundle.year,
+            })
             _assert_urls_grounded(result, bundle)
             conflicts = _detect_extraction_conflicts(result)
             if conflicts:

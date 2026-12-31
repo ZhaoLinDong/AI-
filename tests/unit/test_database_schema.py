@@ -59,7 +59,7 @@ TABLE_NULLABILITY_SPEC: dict[str, dict[str, bool]] = {
     },
     "batch_items": {
         "item_id": False, "batch_id": False, "dataset_id": False, "branch_type": False,
-        "checkpoint_ok": False, "retry_count": False, "executed_at": True,
+        "checkpoint_ok": False, "retry_count": False, "executed_at": True, "staged_artifact": True,
     },
     "failure_logs": {
         "log_id": False, "dataset_id": False, "item_id": False, "dataset_name": False,

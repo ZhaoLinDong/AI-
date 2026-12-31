@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,7 +17,7 @@ from pc_app.pipeline.ai_extractor import (
     AIValidationError,
     extract_datasets_from_section,
 )
-from pc_app.pipeline.batch_graph import get_staging_status, run_batch
+from pc_app.pipeline.batch_graph import get_staging_status, release_interrupted_batch, run_batch
 from pc_app.pipeline.dedup import filter_and_register_candidates
 from pc_app.pipeline.doc_sync import render_and_publish
 from pc_app.pipeline.paper_fetcher import (
@@ -59,6 +60,7 @@ def create_pipeline_state() -> dict[str, Any]:
         "completed_stages": [],
         "failed_stages": [],
         "current_detail": "空闲等待，点击左下角「立即拉取新论文」启动自动化采集流水线",
+        "download_progress": None,
         "updated_at": "",
     }
 
@@ -79,10 +81,15 @@ def update_pipeline_state(
         state["completed_stages"] = []
         state["failed_stages"] = []
         state["active_stage"] = None
+        state["download_progress"] = None
     if running is not None:
         state["running"] = running
+        if not running:
+            state["download_progress"] = None
     if active_stage is not ...:
         state["active_stage"] = active_stage
+        if active_stage != "exec_download":
+            state["download_progress"] = None
     if completed:
         if completed not in state["completed_stages"]:
             state["completed_stages"].append(completed)
@@ -304,18 +311,22 @@ def _run_fetch_job(
             except Exception as exc:
                 _append_log(pipeline_logs, "ERROR", f"网盘清单同步失败：{exc}")
 
+        batch_notice = ""
         if should_trigger_batch and storage is not None:
             update_pipeline_state(
                 pipeline_state,
                 active_stage="batch_sync",
-                detail="⑥ 正在启动 80 GB 动态容量批次下载与 SVIP 推送...",
+                detail="⑥ 正在启动逐份下载、校验和上传...",
             )
             st = get_staging_status(resolved_staging, db=session)
-            if not st.is_empty:
+            active = session.exec(select(BatchJob).where(BatchJob.status.in_(["planning", "running"]))).first()
+            if active is not None:
+                _append_log(pipeline_logs, "WARN", f"批次 {active.batch_id} 正在执行，新候选留在待下载队列。")
+            elif not st.can_start:
                 _append_log(
                     pipeline_logs,
                     "WARN",
-                    f"暂存目录非空（残留 {len(st.remaining_entries)} 项），请清空暂存后启动 80 GB 动态批次。",
+                    "暂存目录含未知文件，请核对并移出后再启动批次。",
                 )
             else:
                 pending_rows = list(
@@ -344,7 +355,7 @@ def _run_fetch_job(
                     _append_log(
                         pipeline_logs,
                         "INFO",
-                        f"已选中 {len(target_ids)} 份含链接待下载数据集，自动启动 80 GB 动态容量批次 {batch_id}...",
+                        f"已选中 {len(target_ids)} 份含链接待下载数据集，自动启动 逐份上传批次 {batch_id}...",
                     )
 
                     def _on_batch_stage(node_id: str, st_kind: str, msg: str) -> None:
@@ -357,6 +368,21 @@ def _run_fetch_job(
                         elif st_kind == "failed":
                             update_pipeline_state(pipeline_state, failed=node_id, detail=msg)
                             _append_log(pipeline_logs, "ERROR", f"[DAG:{node_id}] {msg}")
+
+                    last_dl_log_t = 0.0
+
+                    def _on_dl_progress(prog: Any) -> None:
+                        nonlocal last_dl_log_t
+                        if pipeline_state is not None:
+                            pipeline_state["download_progress"] = prog.model_dump() if prog.active else None
+                            pipeline_state["updated_at"] = datetime.now().strftime("%H:%M:%S")
+                        now_t = time.monotonic()
+                        if prog.active and (now_t - last_dl_log_t) >= 15.0:
+                            last_dl_log_t = now_t
+                            dl_mb = prog.downloaded_bytes / (1024 * 1024)
+                            tot_txt = f" / {prog.total_bytes / (1024 * 1024):.1f} MB ({prog.percent:.1f}%)" if prog.total_bytes else ""
+                            spd_txt = f"{prog.speed_bps / (1024 * 1024):.2f} MB/s"
+                            _append_log(pipeline_logs, "INFO", f"[DOWNLOAD] {prog.slug} ({prog.filename}): {dl_mb:.1f} MB{tot_txt} · {spd_txt}")
 
                     try:
                         summary = run_batch(
@@ -372,18 +398,21 @@ def _run_fetch_job(
                             max_batch_bytes=DEFAULT_MAX_BATCH_BYTES,
                             remote_root=openlist_root,
                             on_stage=_on_batch_stage,
+                            on_download_progress=_on_dl_progress,
                         )
-                        update_pipeline_state(pipeline_state, completed="batch_sync")
+                        if summary.pending_doc_sync:
+                            batch_notice = "，网盘文档待同步，请先保留暂存"
+                            update_pipeline_state(pipeline_state, failed="batch_sync")
+                        else:
+                            update_pipeline_state(pipeline_state, completed="batch_sync")
                         _append_log(
                             pipeline_logs,
-                            "OK",
-                            f"批次 {batch_id} 执行完成（status={summary.status}，成功 {len(summary.succeeded_ids)}，失败 {len(summary.failed_ids)}，延后 {len(summary.deferred_ids)}），请清空暂存目录以放行下一批。",
+                            "WARN" if batch_notice else "OK",
+                            f"批次 {batch_id} 执行完成（status={summary.status}，成功 {len(summary.succeeded_ids)}，失败 {len(summary.failed_ids)}，延后 {len(summary.deferred_ids)}）{batch_notice}",
                         )
                     except Exception as exc:
-                        job_row = session.get(BatchJob, batch_id)
-                        if job_row is not None and job_row.status == "planning":
-                            session.delete(job_row)
-                            session.commit()
+                        release_interrupted_batch(session, batch_id)
+                        batch_notice = f"，批次异常：{exc}"
                         update_pipeline_state(pipeline_state, failed="batch_sync")
                         _append_log(pipeline_logs, "ERROR", f"批次 {batch_id} 执行异常：{exc}")
                 else:
@@ -401,7 +430,7 @@ def _run_fetch_job(
             pipeline_state,
             running=False,
             active_stage=None,
-            detail=f"本轮完成：新增 {total_new_datasets} 份数据集（当前待下载队列 {pending_now} 份）",
+            detail=f"本轮完成：新增 {total_new_datasets} 份数据集（当前待下载队列 {pending_now} 份）{batch_notice}",
         )
 
 

@@ -6,14 +6,16 @@ import os
 import re
 import shlex
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
 import tarfile
+import time
 import zipfile
 from pathlib import Path
 from typing import Any, Callable, Literal
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 import gdown
@@ -64,6 +66,7 @@ _UCI_DATASET_ID_RE = re.compile(r"archive\.ics\.uci\.edu/dataset/(\d+)", re.IGNO
 _UCI_ZIP_RE = re.compile(r"/static/public/\d+/[^\s\"'<>]+\.zip", re.IGNORECASE)
 _GITHUB_REPO_RE = re.compile(r"https?://(?:www\.)?github\.com/([^/\s]+)/([^/\s#?]+)", re.IGNORECASE)
 _CONTENT_DISP_FILENAME_RE = re.compile(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', re.IGNORECASE)
+_CONTENT_RANGE_TOTAL_RE = re.compile(r"bytes\s+\d+-\d+/(\d+)", re.IGNORECASE)
 _SEMANTIC_DL_KEYWORDS = ("download", "export", "csv", "zip", "dataset", "archive", "data", "tar", "xlsx", "xls")
 _HTML_NAV_SYSTEM_PROMPT = """你是科研数据集网页导航专家。
 请仅从用户提供的真实候选链接清单（candidates）中，选出最可能指向目标时间序列数据集文件下载或数据子目录的 1 条链接，严格按 HtmlLinkSelection JSON Schema 返回。
@@ -121,6 +124,18 @@ class SizeProbeResult(BaseModel):
     estimated_bytes: int | None = None
     restricted_reason: str = ""
     resolved_url: str = ""
+
+
+class DownloadProgress(BaseModel):
+    slug: str
+    filename: str
+    downloaded_bytes: int
+    total_bytes: int | None = None
+    percent: float | None = None
+    speed_bps: float = 0.0
+    resumed_from_bytes: int = 0
+    eta_seconds: int | None = None
+    active: bool = True
 
 
 class AcquireArtifact(BaseModel):
@@ -356,6 +371,13 @@ def _resolve_html_download_link(
         return uci_api_url
 
     soup = BeautifulSoup(html_text, "lxml")
+    page = urlparse(final_url)
+    if (page.hostname == "www.ncei.noaa.gov"
+            and page.path.startswith("/data/global-summary-of-the-day/access/")
+            and soup.find("a", href=re.compile(r"(?:^|/)\d{11}\.csv(?:$|\?)", re.I))):
+        raise RestrictedSourceError(
+            "NOAA 目录按年份和站点拆分，不能将单站点 CSV 当作全球数据集。请指定所需范围的完整归档链接。"
+        )
     semantic_candidates: list[str] = []
     seen_semantic: set[str] = set()
 
@@ -551,40 +573,162 @@ def _stream_http_file(
     *,
     max_bytes: int | None,
     retry_wait_seconds: float,
+    slug: str = "",
+    filename: str = "",
+    on_progress: Callable[[DownloadProgress], None] | None = None,
+    max_resumes: int = 12,
+    max_no_progress_retries: int = 3,
 ) -> tuple[str, str, str]:
-    retrying = Retrying(
-        stop=stop_after_attempt(3),
-        wait=wait_fixed(retry_wait_seconds),
-        retry=retry_if_exception_type((httpx.TimeoutException, _RetryableHttpError)),
-        reraise=True,
+    transient_excs = (
+        httpx.TimeoutException,
+        httpx.RemoteProtocolError,
+        httpx.ReadError,
+        httpx.ConnectError,
+        ssl.SSLError,
+        OSError,
+        _RetryableHttpError,
     )
     final_url = url
     content_type = ""
     content_disposition = ""
-    for attempt in retrying:
-        with attempt:
-            with client.stream("GET", url) as resp:
+    resume_count = 0
+    no_progress_failures = 0
+    display_name = filename or part.name.removesuffix(".part")
+
+    def _emit_progress(
+        downloaded: int,
+        total: int | None,
+        speed: float,
+        resumed_from: int,
+        *,
+        active: bool = True,
+    ) -> None:
+        if on_progress is None:
+            return
+        pct: float | None = None
+        eta: int | None = None
+        if total is not None and total > 0:
+            pct = min(round(downloaded * 100.0 / total, 1), 100.0)
+            if speed > 1.0 and downloaded < total:
+                eta = int((total - downloaded) / speed)
+            elif downloaded >= total:
+                eta = 0
+        on_progress(
+            DownloadProgress(
+                slug=slug,
+                filename=display_name,
+                downloaded_bytes=downloaded,
+                total_bytes=total,
+                percent=pct,
+                speed_bps=round(speed, 1),
+                resumed_from_bytes=resumed_from,
+                eta_seconds=eta,
+                active=active,
+            )
+        )
+
+    while True:
+        offset = part.stat().st_size if part.is_file() else 0
+        req_headers = {"Range": f"bytes={offset}-"} if offset > 0 else {}
+        try:
+            with client.stream("GET", url, headers=req_headers) as resp:
+                if resp.status_code == 416 and offset > 0:
+                    part.unlink(missing_ok=True)
+                    no_progress_failures += 1
+                    if no_progress_failures >= max_no_progress_retries:
+                        raise AcquireError(f"续传范围无效 HTTP 416: {url}")
+                    continue
                 if resp.status_code in (429, 502, 503, 504):
                     raise _RetryableHttpError(f"下载源瞬时故障 HTTP {resp.status_code}")
                 if resp.status_code >= 400:
                     raise AcquireError(f"直接下载失败 HTTP {resp.status_code}: {url}")
+
                 final_url = str(resp.url)
                 final_restricted = _check_restricted_source(final_url)
                 if final_restricted:
                     raise RestrictedSourceError(final_restricted)
+
                 content_type = (resp.headers.get("content-type") or "").lower()
                 content_disposition = resp.headers.get("content-disposition") or ""
-                clen = resp.headers.get("content-length")
-                if max_bytes is not None and clen and clen.isdigit() and int(clen) > max_bytes:
-                    raise CapacityOverflowError(f"目标文件体积 {int(clen)} B 超过当前批次容量上限 {max_bytes} B")
-                received = 0
-                with part.open("wb") as fh:
+                clen_raw = resp.headers.get("content-length")
+                clen = int(clen_raw) if (clen_raw and clen_raw.isdigit()) else None
+
+                if resp.status_code == 206 and offset > 0:
+                    start = re.match(r"bytes (\d+)-", resp.headers.get("content-range", ""), re.I)
+                    if start is None or int(start.group(1)) != offset:
+                        raise AcquireError("续传响应起始位置与断点不一致")
+                    mode = "ab"
+                    resumed_from = offset
+                    received = offset
+                    cr_match = _CONTENT_RANGE_TOTAL_RE.search(resp.headers.get("content-range") or "")
+                    if cr_match:
+                        total_bytes: int | None = int(cr_match.group(1))
+                    elif clen is not None:
+                        total_bytes = offset + clen
+                    else:
+                        total_bytes = None
+                else:
+                    mode = "wb"
+                    resumed_from = 0
+                    received = 0
+                    total_bytes = clen
+
+                if max_bytes is not None and total_bytes is not None and total_bytes > max_bytes:
+                    part.unlink(missing_ok=True)
+                    raise CapacityOverflowError(f"目标文件体积 {total_bytes} B 超过当前批次容量上限 {max_bytes} B")
+
+                t_start = time.monotonic()
+                session_bytes = 0
+                last_emit = 0.0
+                _emit_progress(received, total_bytes, 0.0, resumed_from, active=True)
+
+                with part.open(mode) as fh:
                     for chunk in resp.iter_bytes():
+                        if not chunk:
+                            continue
                         received += len(chunk)
+                        session_bytes += len(chunk)
                         if max_bytes is not None and received > max_bytes:
-                            raise CapacityOverflowError(f"流式下载体积已超过当前批次容量上限（80 GB 门控，限制 {max_bytes} B）")
+                            fh.close()
+                            part.unlink(missing_ok=True)
+                            raise CapacityOverflowError(
+                                f"流式下载体积已超过当前批次容量上限（80 GB 门控，限制 {max_bytes} B）"
+                            )
                         fh.write(chunk)
-    return final_url, content_type, content_disposition
+                        now_t = time.monotonic()
+                        if on_progress is not None and (now_t - last_emit) >= 0.8:
+                            speed = session_bytes / max(now_t - t_start, 0.001)
+                            _emit_progress(received, total_bytes, speed, resumed_from, active=True)
+                            last_emit = now_t
+
+                if resp.status_code == 206 and total_bytes is not None and received != total_bytes:
+                    raise httpx.ReadError(f"断点分段未传完：{received}/{total_bytes} B")
+                elapsed = max(time.monotonic() - t_start, 0.001)
+                _emit_progress(received, total_bytes or received, session_bytes / elapsed, resumed_from, active=False)
+                return final_url, content_type, content_disposition
+        except (CapacityOverflowError, RestrictedSourceError, AcquireError):
+            if not isinstance(sys.exc_info()[1], _RetryableHttpError):
+                raise
+            # _RetryableHttpError 落入下方断点续传重试逻辑
+            exc: Exception = sys.exc_info()[1]  # type: ignore[assignment]
+        except transient_excs as exc_caught:
+            exc = exc_caught
+
+        after_bytes = part.stat().st_size if part.is_file() else 0
+        if after_bytes > offset and resume_count < max_resumes:
+            resume_count += 1
+            no_progress_failures = 0
+            if retry_wait_seconds > 0:
+                time.sleep(retry_wait_seconds)
+            continue
+
+        no_progress_failures += 1
+        if no_progress_failures >= max_no_progress_retries:
+            if isinstance(exc, (httpx.TimeoutException, _RetryableHttpError)):
+                raise AcquireTimeoutError(f"直接下载超时或中断（重试 {max_no_progress_retries} 次失败）: {exc}") from exc
+            raise AcquireError(f"直接下载连接中断（续传 {resume_count} 次后仍失败）: {exc}") from exc
+        if retry_wait_seconds > 0:
+            time.sleep(retry_wait_seconds)
 
 
 def _extract_hf_repo_id(url: str) -> str:
@@ -627,35 +771,51 @@ def _download_zenodo_via_api(
     *,
     max_bytes: int | None,
     retry_wait_seconds: float,
-) -> Path | None:
+    slug: str = "",
+    on_progress: Callable[[DownloadProgress], None] | None = None,
+) -> Path:
     client = HttpClientFactory.build_client("overseas", proxy_cfg=proxy_cfg)
-    part: Path | None = None
     try:
-        resp = client.get(f"https://zenodo.org/api/records/{record_id}")
-        if resp.status_code != 200:
-            return None
-        files = [f for f in (resp.json().get("files") or []) if isinstance(f, dict)]
-        if not files:
-            return None
-        files.sort(key=lambda f: int(f.get("size") or 0), reverse=True)
-        picked = files[0]
-        file_url = (picked.get("links") or {}).get("self") or (picked.get("links") or {}).get("download")
-        key = Path(str(picked.get("key") or f"zenodo_{record_id}.zip")).name
-        if not file_url:
-            return None
+        parts = [p for p in target_dir.glob("*.part") if p.is_file() and not p.is_symlink()]
+        expected_size = None
+        if len(parts) == 1:
+            key = parts[0].name.removesuffix(".part")
+            file_url = f"https://zenodo.org/records/{record_id}/files/{quote(key, safe='')}?download=1"
+        else:
+            resp = client.get(f"https://zenodo.org/api/records/{record_id}")
+            if resp.status_code != 200:
+                raise AcquireError(f"Zenodo 记录 {record_id} 请求失败 HTTP {resp.status_code}")
+            files = [f for f in (resp.json().get("files") or []) if isinstance(f, dict)]
+            if not files:
+                raise AcquireError(f"Zenodo 记录 {record_id} 未提供可下载文件")
+            picked = max(files, key=lambda f: int(f.get("size") or 0))
+            file_url = (picked.get("links") or {}).get("self") or (picked.get("links") or {}).get("download")
+            key = Path(str(picked.get("key") or f"zenodo_{record_id}.zip")).name
+            expected_size = picked.get("size")
+            if not file_url:
+                raise AcquireError(f"Zenodo 记录 {record_id} 缺少文件链接")
         dest = target_dir / key
         part = target_dir / f"{key}.part"
-        _stream_http_file(client, str(file_url), part, max_bytes=max_bytes, retry_wait_seconds=retry_wait_seconds)
+        _stream_http_file(
+            client,
+            str(file_url),
+            part,
+            max_bytes=max_bytes,
+            retry_wait_seconds=retry_wait_seconds,
+            slug=slug,
+            filename=key,
+            on_progress=on_progress,
+        )
+        if expected_size and part.stat().st_size != int(expected_size):
+            raise AcquireError(f"Zenodo 文件长度不匹配：{key}")
         part.replace(dest)
         return dest
-    except CapacityOverflowError:
-        raise
-    except Exception:
-        return None
+    except httpx.TimeoutException as exc:
+        raise AcquireTimeoutError(f"Zenodo 记录 {record_id} 请求超时: {exc}") from exc
+    except (httpx.HTTPError, ValueError) as exc:
+        raise AcquireError(f"Zenodo 记录 {record_id} 请求或解析失败: {exc}") from exc
     finally:
         client.close()
-        if part is not None and part.exists():
-            part.unlink()
 
 
 def execute_direct_download(
@@ -671,6 +831,7 @@ def execute_direct_download(
     ai_client: StructuredAIClient | None = None,
     fallback_repo_urls: list[str] | None = None,
     hf_benchmark_repos: list[str] | None = None,
+    on_progress: Callable[[DownloadProgress], None] | None = None,
 ) -> AcquireArtifact:
     restricted = _check_restricted_source(plan_item.source_url)
     if restricted:
@@ -691,15 +852,16 @@ def execute_direct_download(
                     proxy_cfg,
                     max_bytes=max_bytes,
                     retry_wait_seconds=retry_wait_seconds,
+                    slug=plan_item.slug,
+                    on_progress=on_progress,
                 )
-                if zen_out is not None and zen_out.is_file():
-                    return AcquireArtifact(
-                        dataset_id=plan_item.dataset_id,
-                        slug=plan_item.slug,
-                        local_path=zen_out,
-                        tool_used="httpx",
-                        branch_type="direct_download",
-                    )
+                return AcquireArtifact(
+                    dataset_id=plan_item.dataset_id,
+                    slug=plan_item.slug,
+                    local_path=zen_out,
+                    tool_used="httpx",
+                    branch_type="direct_download",
+                )
         runner = datahugger_fn or _default_datahugger_download
         already_tried_datahugger = True
         try:
@@ -781,7 +943,8 @@ def execute_direct_download(
         )
 
     def _is_html_payload(part_path: Path, ctype: str) -> bool:
-        head = part_path.read_bytes()[:512].lstrip().lower() if part_path.is_file() else b""
+        with part_path.open("rb") as stream:
+            head = stream.read(512).lstrip().lower()
         return ("text/html" in ctype) or any(head.startswith(p) for p in _HTML_PREFIXES)
 
     def _save_non_html(part_path: Path, resolved_url: str, ctype: str, cdisp: str) -> AcquireArtifact:
@@ -796,7 +959,8 @@ def execute_direct_download(
             branch_type="direct_download",
         )
 
-    part = target_dir / f"{_infer_filename(plan_item)}.part"
+    initial_name = _infer_filename(plan_item)
+    part = target_dir / f"{initial_name}.part"
     client = HttpClientFactory.build_client("overseas", proxy_cfg=proxy_cfg)
     try:
         final_url, content_type, content_disp = _stream_http_file(
@@ -805,6 +969,9 @@ def execute_direct_download(
             part,
             max_bytes=max_bytes,
             retry_wait_seconds=retry_wait_seconds,
+            slug=plan_item.slug,
+            filename=initial_name,
+            on_progress=on_progress,
         )
         if not _is_html_payload(part, content_type):
             return _save_non_html(part, final_url, content_type, content_disp)
@@ -820,13 +987,17 @@ def execute_direct_download(
             resolved_file_url = _resolve_html_download_link(cur_html, cur_url, client=client)
             if resolved_file_url and resolved_file_url not in visited_urls:
                 visited_urls.add(resolved_file_url)
-                part = target_dir / f"{_infer_filename_from_url(resolved_file_url, plan_item.slug, 'httpx')}.part"
+                hop_name = _infer_filename_from_url(resolved_file_url, plan_item.slug, "httpx")
+                part = target_dir / f"{hop_name}.part"
                 dl_url, dl_ct, dl_cd = _stream_http_file(
                     client,
                     resolved_file_url,
                     part,
                     max_bytes=max_bytes,
                     retry_wait_seconds=retry_wait_seconds,
+                    slug=plan_item.slug,
+                    filename=hop_name,
+                    on_progress=on_progress,
                 )
                 if not _is_html_payload(part, dl_ct):
                     return _save_non_html(part, dl_url, dl_ct, dl_cd)
@@ -840,7 +1011,8 @@ def execute_direct_download(
             if selection is None or selection.selected_url in visited_urls:
                 break
             visited_urls.add(selection.selected_url)
-            part = target_dir / f"{_infer_filename_from_url(selection.selected_url, plan_item.slug, 'httpx')}.part"
+            nav_name = _infer_filename_from_url(selection.selected_url, plan_item.slug, "httpx")
+            part = target_dir / f"{nav_name}.part"
             try:
                 next_url, next_ct, next_cd = _stream_http_file(
                     client,
@@ -848,6 +1020,9 @@ def execute_direct_download(
                     part,
                     max_bytes=max_bytes,
                     retry_wait_seconds=retry_wait_seconds,
+                    slug=plan_item.slug,
+                    filename=nav_name,
+                    on_progress=on_progress,
                 )
             except CapacityOverflowError:
                 raise
@@ -926,6 +1101,9 @@ def execute_direct_download(
                         part,
                         max_bytes=max_bytes,
                         retry_wait_seconds=retry_wait_seconds,
+                        slug=plan_item.slug,
+                        filename=hf_name,
+                        on_progress=on_progress,
                     )
                     if not _is_html_payload(part, dl_ct):
                         final_dest = target_dir / hf_name

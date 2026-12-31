@@ -277,6 +277,7 @@ def extract_sections_from_markdown(
 
     meta_block = (
         f"# Paper Metadata\n"
+        f"- Paper ID: {paper.paper_id}\n"
         f"- Title: {paper.title}\n"
         f"- Venue: {paper.venue} ({paper.year})\n"
         f"- Repo: {paper.repo_url or 'N/A'}\n"

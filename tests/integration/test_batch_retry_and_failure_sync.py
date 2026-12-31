@@ -204,7 +204,7 @@ def test_tc_t44_ep_001_four_succeed_one_fails_three_times_strong_sync(db_session
 
     assert isinstance(summary, BatchRunSummary)
     assert summary.gate_blocked is False
-    assert summary.status == "paused_cleanup"
+    assert summary.status == "completed" and summary.staging_cleared
     assert len(summary.succeeded_ids) == 4
     assert summary.failed_ids == [broken_id]
     assert attempts[broken_id] == 3  # 精确重试 3 次，不多不少
@@ -318,7 +318,7 @@ def test_tc_t44_ep_003_record_terminal_failure_direct_seam_syncs_all(db_session:
 
 
 def test_tc_t44_bva_001_single_item_batch_boundary(db_session: Session, tmp_path: Path) -> None:
-    """TC-T44-BVA-001 [BVA/边界值] 单条 1 份数据集最小批次边界正常完成并进入 paused_cleanup。"""
+    """TC-T44-BVA-001 [BVA/边界值] 单条 1 份数据集最小批次边界正常完成且已自动释放暂存。"""
     ds = _seed_pending_datasets(db_session, [("MiniTS", "direct_download", "https://files.example.org/mini.csv")])[0]
     assert ds.dataset_id is not None
     storage = _FakeStorage()
@@ -334,7 +334,7 @@ def test_tc_t44_bva_001_single_item_batch_boundary(db_session: Session, tmp_path
         direct_downloader=lambda item, st, _p: _write_csv_artifact(item, st),
     )
     assert summary.succeeded_ids == [ds.dataset_id]
-    assert summary.status == "paused_cleanup"
+    assert summary.status == "completed" and summary.staging_cleared
 
 
 # ---------------------------------------------------------------------------
